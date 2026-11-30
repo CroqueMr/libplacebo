@@ -322,7 +322,8 @@ static void generate_shaders(pl_dispatch dp,
     pl_str_builder pre = dp->tmp[TMP_PRELUDE];
     ADD(pre, "#version %d%s\n", gpu->glsl.version,
         (gpu->glsl.gles && gpu->glsl.version > 100) ? " es" : "");
-    if (pass_params->type == PL_PASS_COMPUTE)
+    const bool gles_compute = gpu->glsl.gles && gpu->glsl.compute;
+    if (pass_params->type == PL_PASS_COMPUTE && !gles_compute)
         ADD(pre, "#extension GL_ARB_compute_shader : enable\n");
 
     // Enable all extensions needed for different types of input
@@ -365,9 +366,9 @@ static void generate_shaders(pl_dispatch dp,
 
     if (has_img && !gpu->glsl.gles)
         ADD(pre, "#extension GL_ARB_shader_image_load_store : enable\n");
-    if (has_ubo)
+    if (has_ubo && !gles_compute)
         ADD(pre, "#extension GL_ARB_uniform_buffer_object : enable\n");
-    if (has_ssbo)
+    if (has_ssbo && !gles_compute)
         ADD(pre, "#extension GL_ARB_shader_storage_buffer_object : enable\n");
     if (has_texel)
         ADD(pre, "#extension GL_ARB_texture_buffer_object : enable\n");
@@ -387,12 +388,17 @@ static void generate_shaders(pl_dispatch dp,
     pre = dp->tmp[TMP_PRELUDE_TAIL];
 
     if (gpu->glsl.gles) {
-        // Use 32-bit precision for floats if possible
-        ADD(pre, "#ifdef GL_FRAGMENT_PRECISION_HIGH \n"
-                 "precision highp float;            \n"
-                 "#else                             \n"
-                 "precision mediump float;          \n"
-                 "#endif                            \n");
+        // GLES compute requires highp floats; do not depend on a fragment-stage macro.
+        if (gles_compute) {
+            ADD(pre, "precision highp float; \n");
+        } else {
+            // Use 32-bit precision for floats if possible
+            ADD(pre, "#ifdef GL_FRAGMENT_PRECISION_HIGH \n"
+                     "precision highp float;            \n"
+                     "#else                             \n"
+                     "precision mediump float;          \n"
+                     "#endif                            \n");
+        }
 
         // GLSL ES returns texture lookups at the precision of the sampler
         ADD(pre, "precision highp sampler2D; \n");
@@ -516,7 +522,7 @@ static void generate_shaders(pl_dispatch dp,
             pl_tex tex = sd->binding.object;
             const char *format = tex->params.format->glsl_format;
             int dims = pl_tex_params_dimension(tex->params);
-            if (gpu->glsl.vulkan) {
+            if (gpu->glsl.vulkan || gles_compute) {
                 if (format) {
                     ADD(pre, "layout(binding=%d, %s) ", desc->binding, format);
                 } else {
@@ -531,8 +537,14 @@ static void generate_shaders(pl_dispatch dp,
                 ADD(pre, " coherent");
             if (sd->memory & PL_MEMORY_VOLATILE)
                 ADD(pre, " volatile");
-            ADD(pre, " restrict uniform %s "$";\n",
-                types[dims], sh_ident_unpack(desc->name));
+            if (gles_compute) {
+                char prefix = sampler_prefixes[tex->params.format->type];
+                ADD(pre, " restrict uniform highp %c%s "$";\n",
+                    prefix, types[dims], sh_ident_unpack(desc->name));
+            } else {
+                ADD(pre, " restrict uniform %s "$";\n",
+                    types[dims], sh_ident_unpack(desc->name));
+            }
             break;
         }
 

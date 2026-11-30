@@ -121,7 +121,8 @@ static void add_exts_str(void *alloc, ext_arr_t *arr, const char *extstr)
     }
 }
 
-pl_opengl pl_opengl_create(pl_log log, const struct pl_opengl_params *params)
+static pl_opengl opengl_create(pl_log log, const struct pl_opengl_params *params,
+                               bool enable_gles_compute)
 {
     params = PL_DEF(params, &pl_opengl_default_params);
     struct pl_opengl_t *pl_gl = pl_zalloc_obj(NULL, pl_gl, struct gl_ctx);
@@ -293,7 +294,7 @@ pl_opengl pl_opengl_create(pl_log log, const struct pl_opengl_params *params)
         }
     }
 
-    pl_gl->gpu = pl_gpu_create_gl(log, pl_gl, params);
+    pl_gl->gpu = pl_gpu_create_gl(log, pl_gl, params, enable_gles_compute);
     if (!pl_gl->gpu)
         goto error;
 
@@ -305,6 +306,16 @@ error:
     gl_release_current(pl_gl);
     pl_opengl_destroy((pl_opengl *) &pl_gl);
     return NULL;
+}
+
+pl_opengl pl_opengl_create(pl_log log, const struct pl_opengl_params *params)
+{
+    return opengl_create(log, params, false);
+}
+
+pl_opengl pl_opengl_create_with_gles_compute(pl_log log, const struct pl_opengl_params *params)
+{
+    return opengl_create(log, params, true);
 }
 
 bool gl_make_current(pl_opengl pl_gl)

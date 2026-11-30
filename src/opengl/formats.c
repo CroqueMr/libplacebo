@@ -255,6 +255,33 @@ static const struct gl_format formats_basic_vertex[] = {
     {GL_RGBA32F,        RGBA,  FLT, FMT("rgba32f", 32, FLOAT, V)},
 };
 
+// GLES 3.1/3.2 permits fewer core image formats than desktop GL. Among
+// these, only the single-component 32-bit formats support read/write access.
+static enum pl_fmt_caps image_caps(bool gles, GLint format)
+{
+    if (!gles)
+        return PL_FMT_CAP_STORABLE | PL_FMT_CAP_READWRITE;
+    switch (format) {
+    case GL_R32F:
+    case GL_R32I:
+    case GL_R32UI:
+        return PL_FMT_CAP_STORABLE | PL_FMT_CAP_READWRITE;
+    case GL_RGBA32F:
+    case GL_RGBA16F:
+    case GL_RGBA8:
+    case GL_RGBA8_SNORM:
+    case GL_RGBA32I:
+    case GL_RGBA16I:
+    case GL_RGBA8I:
+    case GL_RGBA32UI:
+    case GL_RGBA16UI:
+    case GL_RGBA8UI:
+        return PL_FMT_CAP_STORABLE;
+    default:
+        return 0;
+    }
+}
+
 static void add_format(pl_gpu pgpu, const struct gl_format *gl_fmt)
 {
     struct pl_gpu_t *gpu = (struct pl_gpu_t *) pgpu;
@@ -411,7 +438,7 @@ static void add_format(pl_gpu pgpu, const struct gl_format *gl_fmt)
         fmt->caps |= PL_FMT_CAP_HOST_READABLE;
 
     if (gpu->glsl.compute && fmt->glsl_format && p->has_storage)
-        fmt->caps |= PL_FMT_CAP_STORABLE | PL_FMT_CAP_READWRITE;
+        fmt->caps |= image_caps(p->gles_ver != 0, gl_fmt->ifmt);
 
     // GLES 2 can't do blitting
     if (p->gles_ver && p->gles_ver < 30)

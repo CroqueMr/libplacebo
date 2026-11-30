@@ -290,8 +290,11 @@ pl_pass gl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
     for (int i = 0; i < params->num_descriptors; i++) {
         const struct pl_desc *desc = &params->descriptors[i];
         switch (desc->type) {
-        case PL_DESC_SAMPLED_TEX:
-        case PL_DESC_STORAGE_IMG: {
+        case PL_DESC_STORAGE_IMG:
+            if (gpu->glsl.gles && gpu->glsl.compute)
+                break; // Explicit layout binding in GLSL ES.
+            // fall through
+        case PL_DESC_SAMPLED_TEX: {
             // For compatibility with older OpenGL, we need to explicitly
             // update the texture/image unit bindings after creating the shader
             // program, since specifying it directly requires GLSL 4.20+

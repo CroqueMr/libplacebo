@@ -28,6 +28,11 @@ pl_opengl pl_opengl_create(pl_log log, const struct pl_opengl_params *params)
     return NULL;
 }
 
+pl_opengl pl_opengl_create_with_gles_compute(pl_log log, const struct pl_opengl_params *params)
+{
+    return pl_opengl_create(log, params);
+}
+
 void pl_opengl_destroy(pl_opengl *pgl)
 {
     pl_opengl gl = *pgl;
