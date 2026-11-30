@@ -21,7 +21,8 @@
 #include "common.h"
 
 // Thread safety: Unsafe, same as pl_gpu_destroy
-pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl gl, const struct pl_opengl_params *params);
+pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl gl, const struct pl_opengl_params *params,
+                        bool enable_gles_compute);
 
 // --- pl_gpu internal structs and functions
 

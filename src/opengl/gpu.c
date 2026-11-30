@@ -103,7 +103,8 @@ static inline size_t get_page_size(void)
         *(field) = tmp;                     \
     } while (0)
 
-pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_params *params)
+pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_params *params,
+                        bool enable_gles_compute)
 {
     struct pl_gpu_t *gpu = pl_zalloc_obj(NULL, gpu, struct pl_gl);
     gpu->log = log;
@@ -158,7 +159,13 @@ pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_para
                 params->max_glsl_version, glsl->version);
     }
 
-    if (gl_test_ext(gpu, "GL_ARB_compute_shader", 43, 0) && glsl->version >= 420) {
+    const bool gles_compute = enable_gles_compute && p->gles_ver >= 31 &&
+                              glsl->version >= 310 && gl->DispatchCompute &&
+                              gl->BindImageTexture && gl->MemoryBarrier &&
+                              gl->TexStorage2D && gl->GetIntegeri_v;
+    if ((gl_test_ext(gpu, "GL_ARB_compute_shader", 43, 0) && glsl->version >= 420) ||
+        gles_compute)
+    {
         glsl->compute = !params->no_compute;
         get(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE, &glsl->max_shmem_size);
         get(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, &glsl->max_group_threads);

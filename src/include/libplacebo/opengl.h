@@ -113,6 +113,13 @@ PL_API extern const struct pl_opengl_params pl_opengl_default_params;
 // context is undefined behavior.
 PL_API pl_opengl pl_opengl_create(pl_log log, const struct pl_opengl_params *params);
 
+// Identical to pl_opengl_create, but permits core compute shaders on OpenGL ES
+// 3.1 or newer when the actual GLSL version and entry points support them.
+// Existing renderers retain the default desktop-only compute admission.
+// `no_compute` remains authoritative, and the parameters ABI is unchanged.
+PL_API pl_opengl pl_opengl_create_with_gles_compute(pl_log log,
+                                                   const struct pl_opengl_params *params);
+
 // All resources allocated from the `pl_gpu` contained by this `pl_opengl` must
 // be explicitly destroyed by the user before calling `pl_opengl_destroy`.
 PL_API void pl_opengl_destroy(pl_opengl *gl);
