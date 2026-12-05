@@ -56,13 +56,44 @@ enum pl_cb1_base_mode {
     PL_CB1_BASE_BT2408,
     PL_CB1_BASE_BT2446A,
     PL_CB1_BASE_BT2446A_INVERSE,
+    PL_CB1_BASE_DYNAMIC_COMPRESSION,
+    PL_CB1_BASE_DYNAMIC_LIBPLACEBO,
+};
+
+struct pl_cb1_dynamic_compression {
+    float threshold_nits, strength, fallback_peak, scene_average;
 };
 
 struct pl_cb1_hdr_mapping {
     float source_peak, target_peak, expansion_start;
     struct pl_cb1_compressor compressor;
     enum pl_cb1_base_mode mode;
+#ifdef __cplusplus
+    struct pl_cb1_dynamic_compression dynamic = {};
+#else
+    struct pl_cb1_dynamic_compression dynamic;
+#endif
 };
+
+// Eight bins per stop, starting at 2^-10 nits. Bin zero includes black.
+#define PL_CB1_DYNAMIC_BINS 192
+#define PL_CB1_DYNAMIC_BIN_GLSL "(1u + uint(clamp(floor(log2(max(v, 0.0009765625)) * 8.0) + 80.0, 0.0, 190.0)))"
+
+struct pl_cb1_scene_peak {
+    float peak_bin, middle_bin, mapped_nits, average_pq, average_nits;
+};
+
+// Percentile rejection, IIR smoothing and scene-cut hysteresis in the same
+// perceptual spirit as libplacebo's HDR peak detector, on sparse video samples.
+PL_API_BEGIN
+PL_API float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
+                                      const uint32_t bins[PL_CB1_DYNAMIC_BINS]);
+PL_API_END
+
+static inline bool pl_cb1_dynamic_mapping(enum pl_cb1_base_mode mode)
+{
+    return mode == PL_CB1_BASE_DYNAMIC_COMPRESSION || mode == PL_CB1_BASE_DYNAMIC_LIBPLACEBO;
+}
 
 #define PL_CB1_SDR_SUPERWHITE_NITS 122.976959f
 
@@ -87,11 +118,24 @@ static inline bool pl_cb1_hdr_peak_expansion(struct pl_cb1_hdr_mapping m)
 
 PL_API_BEGIN
 PL_API float pl_cb1_standard_mapping_sample(enum pl_cb1_base_mode mode, float nits);
+PL_API float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits);
 PL_API_END
 
 static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
 {
     if (!pl_cb1_compressor_valid(m.compressor))
+        return false;
+    if (pl_cb1_dynamic_mapping(m.mode))
+        return m.target_peak >= 20 && m.target_peak <= 10000 &&
+            m.source_peak >= 0 && m.source_peak <= 10000 &&
+            !m.expansion_start && m.dynamic.fallback_peak > 0 && m.dynamic.fallback_peak <= 10000 &&
+            !m.compressor.ratio && m.dynamic.threshold_nits >= 0 &&
+            m.dynamic.threshold_nits < m.target_peak &&
+            m.dynamic.strength >= 0 && m.dynamic.strength <= 1 &&
+            m.dynamic.scene_average >= 0 && m.dynamic.scene_average <= 10000 &&
+            (m.mode != PL_CB1_BASE_DYNAMIC_LIBPLACEBO ||
+             (!m.dynamic.threshold_nits && m.dynamic.strength == 1));
+    if (m.dynamic.threshold_nits || m.dynamic.strength || m.dynamic.fallback_peak || m.dynamic.scene_average)
         return false;
     if (m.mode != PL_CB1_BASE_HDR) {
         if (m.source_peak || m.expansion_start || m.compressor.ratio)
@@ -123,6 +167,8 @@ static inline float pl_cb1_hdr_mapping_sample(struct pl_cb1_hdr_mapping m, float
 {
     if (!pl_cb1_hdr_mapping_active(m) || nits <= 0)
         return nits;
+    if (pl_cb1_dynamic_mapping(m.mode))
+        return pl_cb1_dynamic_compression_sample(m, nits);
     if (m.mode == PL_CB1_BASE_IDENTITY)
         return fminf(nits, m.target_peak);
     if (m.mode == PL_CB1_BASE_SDR_EXPANSION)

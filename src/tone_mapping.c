@@ -18,6 +18,7 @@
 #include <math.h>
 
 #include "common.h"
+#include <libplacebo/cb1_processing.h>
 
 #include <libplacebo/tone_mapping.h>
 
@@ -511,6 +512,95 @@ const struct pl_tone_map_function pl_tone_map_bt2390 = {
     .param_max = 2.00,
     .map = bt2390,
 };
+
+// Keep a unit-slope entry at the threshold and a small reserve past the
+// measured peak. The square-root shoulder spreads the highlight range.
+static float cb1_compression_nits(float x, float knee, float target, float peak)
+{
+    if (peak <= target || x <= knee)
+        return fminf(x, target);
+    const float reserve = fminf(.02f * (target - knee), .25f * (peak - target));
+    const float height = (target - knee) - reserve;
+    const float span = peak - knee;
+    if (x <= peak) {
+        const float u = x - knee;
+        return knee + 2 * height * u / (height + sqrtf(height * height + 4 * (span - height) * u));
+    }
+    const float above = (x - peak) * height / (2 * span - height);
+    return target - reserve + reserve * above / (reserve + above);
+}
+
+float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
+                                             const uint32_t bins[PL_CB1_DYNAMIC_BINS])
+{
+    uint64_t count = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++)
+        count += bins[i];
+    if (count < 32)
+        return state->mapped_nits;
+    const uint64_t top = count - count / 500;
+    uint64_t seen = 0;
+    float peak = 0, middle = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++) {
+        seen += bins[i];
+        if (!middle && seen >= count / 2)
+            middle = i;
+        if (seen >= top) {
+            peak = i;
+            break;
+        }
+    }
+    const float coefficient = !state->mapped_nits ||
+        fabsf(middle - state->middle_bin) >= 16 ? 1 :
+        peak > state->peak_bin ? .50f : .20f;
+    state->peak_bin += coefficient * (peak - state->peak_bin);
+    state->middle_bin = middle;
+    // Quantise only the published value to avoid regenerating a LUT for noise.
+    const float nits = exp2f((roundf(state->peak_bin) - 80.5f) / 8.0f);
+    state->mapped_nits = fminf(nits, 10000);
+    // Average in PQ, as in the libplacebo pivot. Reuse the peak histogram so
+    // both methods observe the same video region and require a single readback.
+    double sum = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++) {
+        if (bins[i]) {
+            const float nits = fminf(10000, exp2f(((float) i - 80.5f) / 8.0f));
+            sum += bins[i] * pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits);
+        }
+    }
+    const float average = sum / (count + bins[0]);
+    state->average_pq = PL_MIX(state->average_pq, average, coefficient);
+    // Keep scene noise from replacing a GPU LUT every time we sample.
+    state->average_nits = fminf(state->mapped_nits,
+        pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, roundf(state->average_pq * 256) / 256));
+    return state->mapped_nits;
+}
+
+float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits)
+{
+    if (m.mode == PL_CB1_BASE_DYNAMIC_LIBPLACEBO) {
+        const float peak = m.source_peak > 0 ? m.source_peak : m.dynamic.fallback_peak;
+        if (nits <= 0 || peak <= m.target_peak)
+            return fminf(nits, m.target_peak);
+        const struct pl_tone_map_params spline = {
+            .function = &pl_tone_map_spline, .constants = {PL_TONE_MAP_CONSTANTS},
+            .input_scaling = PL_HDR_NITS, .output_scaling = PL_HDR_NITS,
+            .input_min = 0.001f, .input_max = peak,
+            .input_avg = m.source_peak > 0 ? m.dynamic.scene_average : 0,
+            .output_min = 0.001f, .output_max = m.target_peak,
+        };
+        return pl_tone_map_sample(nits, &spline);
+    }
+    if (nits <= m.dynamic.threshold_nits)
+        return nits;
+    const float knee = m.dynamic.threshold_nits, target = m.target_peak;
+    const float fixed = cb1_compression_nits(nits, knee, target, m.dynamic.fallback_peak);
+    if (m.source_peak <= 0 || m.dynamic.strength <= 0)
+        return fminf(fminf(target, nits), fixed);
+    const float scene = cb1_compression_nits(nits, knee, target, m.source_peak);
+    const float strength = m.dynamic.strength;
+    const float output = fixed * (1 - strength) + scene * strength;
+    return fminf(fminf(target, nits), output);
+}
 
 static void bt2446a(float *lut, const struct pl_tone_map_params *params)
 {

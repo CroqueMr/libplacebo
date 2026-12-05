@@ -433,7 +433,7 @@ struct pl_render_params {
 #define pl_render_params(...) (&(struct pl_render_params) { PL_RENDER_DEFAULTS __VA_ARGS__ })
 PL_API extern const struct pl_render_params pl_render_fast_params;
 
-#define PL_CB1_CURVE_ABI ((14u << 16) | (unsigned)sizeof(struct pl_render_params))
+#define PL_CB1_CURVE_ABI ((16u << 16) | (unsigned)sizeof(struct pl_render_params))
 PL_API unsigned pl_cb1_curve_abi(void);
 PL_API unsigned pl_cb1_fel_filter_abi(void);
 
