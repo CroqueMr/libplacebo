@@ -531,7 +531,13 @@ static float cb1_compression_nits(float x, float knee, float target, float peak)
 }
 
 float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
-                                             const uint32_t bins[PL_CB1_DYNAMIC_BINS])
+                               const uint32_t bins[PL_CB1_DYNAMIC_BINS])
+{
+    return pl_cb1_update_scene_peak_with_speed(state, bins, 1.0f);
+}
+
+float pl_cb1_update_scene_peak_with_speed(struct pl_cb1_scene_peak *state,
+    const uint32_t bins[PL_CB1_DYNAMIC_BINS], float speed)
 {
     uint64_t count = 0;
     for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++)
@@ -550,9 +556,12 @@ float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
             break;
         }
     }
-    const float coefficient = !state->mapped_nits ||
+    float coefficient = !state->mapped_nits ||
         fabsf(middle - state->middle_bin) >= 16 ? 1 :
         peak > state->peak_bin ? .50f : .20f;
+    // Scale the filter's time constant and keep cuts and the default exact.
+    if (coefficient < 1.0f && speed >= 0.5f && speed <= 2.0f && speed != 1.0f)
+        coefficient = 1.0f - powf(1.0f - coefficient, speed);
     state->peak_bin += coefficient * (peak - state->peak_bin);
     state->middle_bin = middle;
     // Quantise only the published value to avoid regenerating a LUT for noise.

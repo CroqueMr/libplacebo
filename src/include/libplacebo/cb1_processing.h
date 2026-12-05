@@ -62,6 +62,11 @@ enum pl_cb1_base_mode {
 
 struct pl_cb1_dynamic_compression {
     float threshold_nits, strength, fallback_peak, scene_average;
+#ifdef __cplusplus
+    float adaptation_speed = 0.0f;
+#else
+    float adaptation_speed;
+#endif
 };
 
 struct pl_cb1_hdr_mapping {
@@ -88,6 +93,9 @@ struct pl_cb1_scene_peak {
 PL_API_BEGIN
 PL_API float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
                                       const uint32_t bins[PL_CB1_DYNAMIC_BINS]);
+// Zero uses the original speed for callers that zero-initialise the mapping.
+PL_API float pl_cb1_update_scene_peak_with_speed(struct pl_cb1_scene_peak *state,
+    const uint32_t bins[PL_CB1_DYNAMIC_BINS], float speed);
 PL_API_END
 
 static inline bool pl_cb1_dynamic_mapping(enum pl_cb1_base_mode mode)
@@ -133,9 +141,12 @@ static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
             m.dynamic.threshold_nits < m.target_peak &&
             m.dynamic.strength >= 0 && m.dynamic.strength <= 1 &&
             m.dynamic.scene_average >= 0 && m.dynamic.scene_average <= 10000 &&
+            (m.dynamic.adaptation_speed == 0 ||
+             (m.dynamic.adaptation_speed >= 0.5f && m.dynamic.adaptation_speed <= 2.0f)) &&
             (m.mode != PL_CB1_BASE_DYNAMIC_LIBPLACEBO ||
              (!m.dynamic.threshold_nits && m.dynamic.strength == 1));
-    if (m.dynamic.threshold_nits || m.dynamic.strength || m.dynamic.fallback_peak || m.dynamic.scene_average)
+    if (m.dynamic.threshold_nits || m.dynamic.strength || m.dynamic.fallback_peak ||
+        m.dynamic.scene_average || m.dynamic.adaptation_speed)
         return false;
     if (m.mode != PL_CB1_BASE_HDR) {
         if (m.source_peak || m.expansion_start || m.compressor.ratio)
