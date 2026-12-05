@@ -532,8 +532,15 @@ static void unbind_desc(pl_gpu gpu, pl_pass pass, int index,
         pl_buf buf = db->object;
         struct pl_buf_gl *buf_gl = PL_PRIV(buf);
         gl->BindBufferBase(GL_SHADER_STORAGE_BUFFER, desc->binding, 0);
-        if (desc->access != PL_DESC_ACCESS_READONLY)
+        if (desc->access != PL_DESC_ACCESS_READONLY) {
             gl->MemoryBarrier(buf_gl->barrier);
+            // pl_buf_poll must cover shader writes before a persistent host read.
+            if (buf->params.host_mapped) {
+                if (buf_gl->fence)
+                    gl->DeleteSync(buf_gl->fence);
+                buf_gl->fence = gl->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            }
+        }
         return;
     }
     case PL_DESC_BUF_TEXEL_UNIFORM:

@@ -18,6 +18,7 @@
 #include <math.h>
 
 #include "common.h"
+#include <libplacebo/cb1_processing.h>
 
 #include <libplacebo/tone_mapping.h>
 
@@ -511,6 +512,41 @@ const struct pl_tone_map_function pl_tone_map_bt2390 = {
     .param_max = 2.00,
     .map = bt2390,
 };
+
+// PQ shoulder with the same unit-slope entry as BT.2390, generalised to
+// preserve a user anchor even at large source-to-display peak ratios.
+static float cb1_compression_pq(float x, float knee, float target, float peak)
+{
+    if (peak <= target || x <= knee)
+        return fminf(x, target);
+    const float reserve = fminf(.02f * (target - knee), .25f * (peak - target));
+    const float top = target - reserve;
+    if (x >= peak) {
+        const float u = (x - peak) / (peak - knee);
+        return top + reserve * u * u / (u * u + 0.0625f);
+    }
+    const float span = peak - knee;
+    const float t = (x - knee) / span;
+    return top - (top - knee) * powf(1 - t, span / (top - knee));
+}
+
+float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits)
+{
+    if (nits <= m.dynamic.threshold_nits)
+        return nits;
+    const float x = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits);
+    const float knee = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.dynamic.threshold_nits);
+    const float target = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.target_peak);
+    const float master = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.dynamic.fallback_peak);
+    const float fixed = cb1_compression_pq(x, knee, target, master);
+    float y = fixed;
+    if (m.source_peak > 0 && m.dynamic.strength > 0) {
+        const float peak = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.source_peak);
+        y = PL_MIX(fixed, cb1_compression_pq(x, knee, target, peak), m.dynamic.strength);
+    }
+    // Guard both the physical cap and compression-only against PQ rounding.
+    return fminf(fminf(m.target_peak, nits), pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, y));
+}
 
 static void bt2446a(float *lut, const struct pl_tone_map_params *params)
 {

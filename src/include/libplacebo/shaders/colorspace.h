@@ -468,6 +468,11 @@ struct pl_cb1_luminance_curve {
     float mapping_target_nits; // Optional authored target, independent of PQ carrier.
     struct pl_cb1_compressor compressor;
     struct pl_cb1_hdr_mapping hdr_mapping;
+#ifdef __cplusplus
+    pl_buf dynamic_peak = nullptr;
+#else
+    pl_buf dynamic_peak;
+#endif
 };
 
 struct pl_color_map_args {
@@ -548,6 +553,11 @@ PL_API void pl_shader_cb1_sample_peak(pl_shader sh, pl_buf buffer,
 PL_API void pl_shader_cb1_sample_output_peak(pl_shader sh, pl_buf buffer,
     const struct pl_raw_primaries *primaries, const float rect[4]);
 // The optional third bank samples source luminance before the circuit mapping.
+// Preserve channel ratios when a saturated highlight reaches the dynamic output cap.
+PL_API void pl_shader_cb1_dynamic_cap(pl_shader sh, float nits);
+// Shader must contain video RGB prior to authored tone mapping.
+PL_API void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_color_space *source, bool prelinearized, const float rect[4]);
 PL_API void pl_shader_cb1_sample_source_peak(pl_shader sh, pl_buf buffer,
     const struct pl_color_space *source, bool prelinearized, const float rect[4]);
 

@@ -56,13 +56,64 @@ enum pl_cb1_base_mode {
     PL_CB1_BASE_BT2408,
     PL_CB1_BASE_BT2446A,
     PL_CB1_BASE_BT2446A_INVERSE,
+    PL_CB1_BASE_DYNAMIC_COMPRESSION,
+};
+
+struct pl_cb1_dynamic_compression {
+    float threshold_nits, strength, fallback_peak;
 };
 
 struct pl_cb1_hdr_mapping {
     float source_peak, target_peak, expansion_start;
     struct pl_cb1_compressor compressor;
     enum pl_cb1_base_mode mode;
+#ifdef __cplusplus
+    struct pl_cb1_dynamic_compression dynamic = {};
+#else
+    struct pl_cb1_dynamic_compression dynamic;
+#endif
 };
+
+// Eight bins per stop, starting at 2^-10 nits. Bin zero includes black.
+#define PL_CB1_DYNAMIC_BINS 192
+#define PL_CB1_DYNAMIC_BIN_GLSL "(1u + uint(clamp(floor(log2(max(v, 0.0009765625)) * 8.0) + 80.0, 0.0, 190.0)))"
+
+struct pl_cb1_scene_peak {
+    float peak_bin, middle_bin, mapped_nits;
+};
+
+// Percentile rejection, IIR smoothing and scene-cut hysteresis in the same
+// perceptual spirit as libplacebo's HDR peak detector, on sparse video samples.
+static inline float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
+                                             const uint32_t bins[PL_CB1_DYNAMIC_BINS])
+{
+    uint64_t count = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++)
+        count += bins[i];
+    if (count < 32)
+        return state->mapped_nits;
+    const uint64_t top = count - count / 500;
+    uint64_t seen = 0;
+    float peak = 0, middle = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++) {
+        seen += bins[i];
+        if (!middle && seen >= count / 2)
+            middle = i;
+        if (seen >= top) {
+            peak = i;
+            break;
+        }
+    }
+    const float coefficient = !state->mapped_nits ||
+        fabsf(middle - state->middle_bin) >= 16 ? 1 :
+        peak > state->peak_bin ? .50f : .20f;
+    state->peak_bin += coefficient * (peak - state->peak_bin);
+    state->middle_bin = middle;
+    // Quantise only the published value to avoid regenerating a LUT for noise.
+    const float nits = exp2f((roundf(state->peak_bin) - 80.5f) / 8.0f);
+    state->mapped_nits = fminf(nits, 10000);
+    return state->mapped_nits;
+}
 
 #define PL_CB1_SDR_SUPERWHITE_NITS 122.976959f
 
@@ -87,11 +138,21 @@ static inline bool pl_cb1_hdr_peak_expansion(struct pl_cb1_hdr_mapping m)
 
 PL_API_BEGIN
 PL_API float pl_cb1_standard_mapping_sample(enum pl_cb1_base_mode mode, float nits);
+PL_API float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits);
 PL_API_END
 
 static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
 {
     if (!pl_cb1_compressor_valid(m.compressor))
+        return false;
+    if (m.mode == PL_CB1_BASE_DYNAMIC_COMPRESSION)
+        return m.target_peak >= 20 && m.target_peak <= 10000 &&
+            m.source_peak >= 0 && m.source_peak <= 10000 &&
+            !m.expansion_start && m.dynamic.fallback_peak > 0 && m.dynamic.fallback_peak <= 10000 &&
+            !m.compressor.ratio && m.dynamic.threshold_nits >= 0 &&
+            m.dynamic.threshold_nits < m.target_peak &&
+            m.dynamic.strength >= 0 && m.dynamic.strength <= 1;
+    if (m.dynamic.threshold_nits || m.dynamic.strength || m.dynamic.fallback_peak)
         return false;
     if (m.mode != PL_CB1_BASE_HDR) {
         if (m.source_peak || m.expansion_start || m.compressor.ratio)
@@ -123,6 +184,8 @@ static inline float pl_cb1_hdr_mapping_sample(struct pl_cb1_hdr_mapping m, float
 {
     if (!pl_cb1_hdr_mapping_active(m) || nits <= 0)
         return nits;
+    if (m.mode == PL_CB1_BASE_DYNAMIC_COMPRESSION)
+        return pl_cb1_dynamic_compression_sample(m, nits);
     if (m.mode == PL_CB1_BASE_IDENTITY)
         return fminf(nits, m.target_peak);
     if (m.mode == PL_CB1_BASE_SDR_EXPANSION)

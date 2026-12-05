@@ -2824,9 +2824,50 @@ void pl_shader_cb1_sample_source_peak(pl_shader sh, pl_buf buffer,
         GLSL("color=cb1_source_signal; }\n");
 }
 
+void pl_shader_cb1_dynamic_cap(pl_shader sh, float nits)
+{
+    if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+        return;
+    GLSL("{float peak=max(max(color.r,color.g),max(color.b,1e-8));"
+         "color.rgb*=min(1.0,"$"/peak);}\n",SH_FLOAT_DYN(nits / PL_COLOR_SDR_WHITE));
+}
+
+void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
+    const struct pl_color_space *source, bool prelinearized, const float rect[4])
+{
+    if (!buffer || !sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+        return;
+    if (!prelinearized) {
+        GLSL("{vec4 cb1_dynamic_signal=color;\n");
+        pl_shader_linearize(sh, source);
+    }
+    struct pl_buffer_var bins = {.var = pl_var_uint("cb1_dynamic_histogram")};
+    bins.var.dim_a = PL_CB1_DYNAMIC_BINS;
+    bins.layout = pl_std430_layout(0, &bins.var);
+    sh_desc(sh, (struct pl_shader_desc){
+        .desc = {.name="CB1DynamicPeak", .type=PL_DESC_BUF_STORAGE,
+                 .access=PL_DESC_ACCESS_READWRITE},
+        .binding.object=buffer, .buffer_vars=&bins, .num_buffer_vars=1});
+    ident_t table = sh_ident_unpack(sh->descs.elem[sh->descs.num-1].buffer_vars[0].var.name);
+    const pl_matrix3x3 xyz = pl_get_rgb2xyz_matrix(pl_raw_primaries_get(source->primaries));
+    ident_t weights = sh_var(sh,(struct pl_shader_var){
+        .var=pl_var_vec3("dynamic_peak_weights"),.data=xyz.m[1],.dynamic=true});
+    GLSL("{vec2 pos=gl_FragCoord.xy; uvec2 p=uvec2(pos); if((p.x&15u)==8u && (p.y&15u)==8u");
+    if (rect) {
+        ident_t area=sh_var(sh,(struct pl_shader_var){
+            .var=pl_var_vec4("dynamic_peak_area"),.data=rect,.dynamic=true});
+        GLSL(" && all(greaterThanEqual(pos,"$".xy)) && all(lessThan(pos,"$".zw))",area,area);
+    }
+    GLSL("){float v=dot(color.rgb,"$")*"$"; "
+         "if(v>0.001 && !isinf(v)) atomicAdd("$"[%s],1u);}}\n",
+         weights, SH_FLOAT_DYN(PL_COLOR_SDR_WHITE), table, PL_CB1_DYNAMIC_BIN_GLSL);
+    if (!prelinearized)
+        GLSL("color=cb1_dynamic_signal;}\n");
+}
+
 static bool apply_target_processing(pl_shader sh, pl_shader_obj *state,
     const struct pl_cb1_processing *processing,struct pl_color_space *dst, pl_buf studio_peak,
-    const float rect[4], float creative_peak)
+    const float rect[4], float creative_peak, bool dynamic_compression)
 {
     if (studio_peak)
         pl_shader_cb1_sample_peak(sh,studio_peak,pl_raw_primaries_get(dst->primaries),rect);
@@ -2836,6 +2877,8 @@ static bool apply_target_processing(pl_shader sh, pl_shader_obj *state,
     if (pl_cb1_processing_active(processing) && !pl_shader_cb1_apply_processing_bounded(sh,state,processing,
             pl_raw_primaries_get(dst->primaries),domain,domain/PL_COLOR_SDR_WHITE,creative_peak))
         return false;
+    if (dynamic_compression)
+        pl_shader_cb1_dynamic_cap(sh,creative_peak);
     if (studio_peak)
         pl_shader_cb1_sample_output_peak(sh,studio_peak,pl_raw_primaries_get(dst->primaries),rect);
     return true;
@@ -2888,6 +2931,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
     const bool compression = compressor.ratio != 0;
     const struct pl_cb1_hdr_mapping hdr_mapping = authored ? authored->hdr_mapping : (struct pl_cb1_hdr_mapping){0};
     const bool creative = pl_cb1_hdr_mapping_active(hdr_mapping);
+    pl_buf dynamic_peak = authored ? authored->dynamic_peak : NULL;
     if (!pl_cb1_hdr_mapping_valid(hdr_mapping) || (creative &&
         (!args->state || compression || mapping || authored->count || args->cb1_tone_map ||
          hdr_mapping.target_peak > args->dst.hdr.max_luma))) {
@@ -3004,12 +3048,13 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
     }
 
     pl_color_space_infer_map(&src, &dst);
+    pl_shader_cb1_sample_dynamic_peak(sh,dynamic_peak,&src,args->prelinearized,rect);
     pl_shader_cb1_sample_source_peak(sh,studio_peak,&src,args->prelinearized,rect);
     if (pl_color_space_equal(&src, &dst) && !cb1_neutral_cm29 && !explicit_tone && !authored && !mapping && !compression && !creative) {
         if (pl_cb1_processing_active(processing)) {
             if (!args->prelinearized)
                 pl_shader_linearize(sh,&src);
-            if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,0)) {
+            if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,0,false)) {
                 SH_FAIL(sh,"Failed CB1 display processing");
                 return;
             }
@@ -3790,7 +3835,8 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
 
 done:
     if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,
-                                 creative ? hdr_mapping.target_peak : 0)) {
+                                 creative ? hdr_mapping.target_peak : 0,
+                                 hdr_mapping.mode == PL_CB1_BASE_DYNAMIC_COMPRESSION)) {
         SH_FAIL(sh,"Failed CB1 display processing");
         return;
     }
