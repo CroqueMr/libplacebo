@@ -530,8 +530,66 @@ static float cb1_compression_pq(float x, float knee, float target, float peak)
     return top - (top - knee) * powf(1 - t, span / (top - knee));
 }
 
+float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
+                                             const uint32_t bins[PL_CB1_DYNAMIC_BINS])
+{
+    uint64_t count = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++)
+        count += bins[i];
+    if (count < 32)
+        return state->mapped_nits;
+    const uint64_t top = count - count / 500;
+    uint64_t seen = 0;
+    float peak = 0, middle = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++) {
+        seen += bins[i];
+        if (!middle && seen >= count / 2)
+            middle = i;
+        if (seen >= top) {
+            peak = i;
+            break;
+        }
+    }
+    const float coefficient = !state->mapped_nits ||
+        fabsf(middle - state->middle_bin) >= 16 ? 1 :
+        peak > state->peak_bin ? .50f : .20f;
+    state->peak_bin += coefficient * (peak - state->peak_bin);
+    state->middle_bin = middle;
+    // Quantise only the published value to avoid regenerating a LUT for noise.
+    const float nits = exp2f((roundf(state->peak_bin) - 80.5f) / 8.0f);
+    state->mapped_nits = fminf(nits, 10000);
+    // Average in PQ, as in the libplacebo pivot. Reuse the peak histogram so
+    // both methods observe the same video region and require a single readback.
+    double sum = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++) {
+        if (bins[i]) {
+            const float nits = fminf(10000, exp2f(((float) i - 80.5f) / 8.0f));
+            sum += bins[i] * pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits);
+        }
+    }
+    const float average = sum / (count + bins[0]);
+    state->average_pq = PL_MIX(state->average_pq, average, coefficient);
+    // Keep scene noise from replacing a GPU LUT every time we sample.
+    state->average_nits = fminf(state->mapped_nits,
+        pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, roundf(state->average_pq * 256) / 256));
+    return state->mapped_nits;
+}
+
 float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits)
 {
+    if (m.mode == PL_CB1_BASE_DYNAMIC_LIBPLACEBO) {
+        const float peak = m.source_peak > 0 ? m.source_peak : m.dynamic.fallback_peak;
+        if (nits <= 0 || peak <= m.target_peak)
+            return fminf(nits, m.target_peak);
+        const struct pl_tone_map_params spline = {
+            .function = &pl_tone_map_spline, .constants = {PL_TONE_MAP_CONSTANTS},
+            .input_scaling = PL_HDR_NITS, .output_scaling = PL_HDR_NITS,
+            .input_min = 0.001f, .input_max = peak,
+            .input_avg = m.source_peak > 0 ? m.dynamic.scene_average : 0,
+            .output_min = 0.001f, .output_max = m.target_peak,
+        };
+        return pl_tone_map_sample(nits, &spline);
+    }
     if (nits <= m.dynamic.threshold_nits)
         return nits;
     const float x = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits);

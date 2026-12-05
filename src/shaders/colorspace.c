@@ -2859,7 +2859,7 @@ void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
         GLSL(" && all(greaterThanEqual(pos,"$".xy)) && all(lessThan(pos,"$".zw))",area,area);
     }
     GLSL("){float v=dot(color.rgb,"$")*"$"; "
-         "if(v>0.001 && !isinf(v)) atomicAdd("$"[%s],1u);}}\n",
+         "if(!isinf(v)) atomicAdd("$"[v>0.001?%s:0u],1u);}}\n",
          weights, SH_FLOAT_DYN(PL_COLOR_SDR_WHITE), table, PL_CB1_DYNAMIC_BIN_GLSL);
     if (!prelinearized)
         GLSL("color=cb1_dynamic_signal;}\n");
@@ -3836,7 +3836,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
 done:
     if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,
                                  creative ? hdr_mapping.target_peak : 0,
-                                 hdr_mapping.mode == PL_CB1_BASE_DYNAMIC_COMPRESSION)) {
+                                 pl_cb1_dynamic_mapping(hdr_mapping.mode))) {
         SH_FAIL(sh,"Failed CB1 display processing");
         return;
     }
