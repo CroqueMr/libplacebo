@@ -544,6 +544,11 @@ PL_API enum pl_cb1_display_lut_status pl_cb1_display_curve_lut(float *gain, size
 
 // Apply optional corrections in target-primary linear light (PL_HDR_NORM).
 // No render dispatch, and no LUT work for identity settings.
+// Relative source-black offset in PQ. Adjusts the existing Expert LUT only.
+PL_API void pl_shader_color_map_cb1_expert(pl_shader sh,
+    const struct pl_color_map_params *params, const struct pl_color_map_args *args,
+    const struct pl_cb1_luminance_curve *curve, float shadow_offset);
+
 PL_API void pl_shader_color_map_cb1_curve_peak(pl_shader sh, const struct pl_color_map_params *params,
     const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4]);
 

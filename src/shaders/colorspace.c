@@ -1388,7 +1388,7 @@ struct sh_color_map_obj {
     // Tone map state
     struct {
         struct pl_tone_map_params params;
-        float cb1_shape[3];
+        float cb1_shape[3], shadow_offset;
         struct pl_tone_map_params reference;
         struct pl_cb1_luminance_curve authored, correction, uploaded;
         float exposure;                     // last dynamic-target exposure
@@ -2103,7 +2103,7 @@ static void visualize_gamut_map(pl_shader sh, pl_rect2df rc,
 
 struct tone_lut_params {
     struct pl_tone_map_params tone;
-    float shape[3];
+    float shape[3], shadow_offset;
     struct pl_cb1_luminance_curve correction;
     float exposure;
     unsigned mapping;
@@ -2275,6 +2275,25 @@ static float cb1_expose_pq(float pq, float exposure)
                          pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pq) * exposure);
 }
 
+static void shift_expert_shadows(float *values, const struct tone_lut_params *p)
+{
+    size_t cells = (p->tone.lut_size - 1) / 4;
+    if (!p->shadow_offset || cells < 2)
+        return;
+
+    const float step = (p->tone.input_max - p->tone.input_min) / (p->tone.lut_size - 1);
+    const float shift = PL_CLAMP(p->shadow_offset / (cells * step), -0.5f, 0.5f);
+    /* Warp the lower quarter of the input domain with fixed endpoints.
+     * Sample only untouched cells, including when scene offsets change sign. */
+    for (size_t j = 1; j < cells; j++) {
+        const size_t i = shift > 0 ? cells - j : j;
+        const float u = (float) i / cells, v = 1 - u;
+        const float at = i - cells * shift * u * v * v;
+        const size_t lo = (size_t) at;
+        values[i] = PL_MIX(values[lo], values[lo + 1], at - lo);
+    }
+}
+
 static void fill_tone_lut(void *data, const struct sh_lut_params *params)
 {
     const struct tone_lut_params *p = params->priv;
@@ -2314,6 +2333,7 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
         }
     } else {
         pl_tone_map_generate(data, &p->tone);
+        shift_expert_shadows(values, p);
         if (!p->correction.count && !p->shape[0] && !p->shape[1] && !p->shape[2])
             return;
     }
@@ -2917,7 +2937,8 @@ unsigned pl_cb1_expert_tone_abi(void)
 
 static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
                                const struct pl_color_map_args *args,
-                               const struct pl_cb1_luminance_curve *authored, pl_buf studio_peak, const float rect[4])
+                               const struct pl_cb1_luminance_curve *authored, pl_buf studio_peak, const float rect[4],
+                               float shadow_offset)
 {
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         return;
@@ -2976,6 +2997,11 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         return;
     }
     const struct pl_tone_map_params *explicit_tone = args->cb1_tone_map;
+    if (shadow_offset && (!explicit_tone || explicit_tone->function != &pl_tone_map_st2094_10 ||
+                          !isfinite(shadow_offset) || fabsf(shadow_offset) > 1)) {
+        SH_FAIL(sh, "Invalid CB1 Expert source-black offset");
+        return;
+    }
     if (authored && (!args->state || authored->count < 2 ||
                      authored->count > PL_ARRAY_SIZE(authored->source))) {
         SH_FAIL(sh, "CB1 luminance curve requires its own tone-mapping state");
@@ -3527,7 +3553,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
             struct tone_lut_params lut_params = {.tone=tone,.exposure=dt_exposure,.valid=&valid,
                 .mapping=mapping,.mastering_peak=mastering_peak,.reference_white=reference_white,
                 .target_peak=requested_target,.compressor=compressor,.hdr_mapping=hdr_mapping,
-                .source_tone=source_tone};
+                .source_tone=source_tone,.shadow_offset=shadow_offset};
             if (correction)
                 lut_params.correction = *correction;
             memcpy(lut_params.shape, args->cb1_tone_shape, sizeof(lut_params.shape));
@@ -3550,7 +3576,8 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                                            reference_white != obj->tone.reference_white)) ||
                               !cb1_curve_equal(&obj->tone.uploaded, &lut_params.correction) ||
                               (correction && obj->tone.exposure != dt_exposure) ||
-                              memcmp(lut_params.shape, obj->tone.cb1_shape, sizeof(lut_params.shape)),
+                              memcmp(lut_params.shape, obj->tone.cb1_shape, sizeof(lut_params.shape)) ||
+                              obj->tone.shadow_offset != shadow_offset,
                 .dynamic    = authored_lut || tone.input_avg > 0, // editing or dynamic metadata
                 .fill       = fill_tone_lut,
                 .priv       = &lut_params,
@@ -3570,6 +3597,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
             obj->tone.params = tone;
             memcpy(obj->tone.cb1_shape, lut_params.shape, sizeof(lut_params.shape));
             obj->tone.exposure = dt_exposure;
+            obj->tone.shadow_offset = shadow_offset;
             if (!lut) {
                 SH_FAIL(sh, "Failed generating tone-mapping LUT!");
                 return;
@@ -3848,19 +3876,25 @@ void pl_shader_color_map_cb1_curve(pl_shader sh, const struct pl_color_map_param
                                    const struct pl_color_map_args *args,
                                    const struct pl_cb1_luminance_curve *curve)
 {
-    shader_color_map_ex(sh, params, args, curve, NULL, NULL);
+    shader_color_map_ex(sh, params, args, curve, NULL, NULL, 0);
+}
+
+void pl_shader_color_map_cb1_expert(pl_shader sh, const struct pl_color_map_params *params,
+    const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, float shadow_offset)
+{
+    shader_color_map_ex(sh, params, args, curve, NULL, NULL, shadow_offset);
 }
 
 void pl_shader_color_map_cb1_curve_peak(pl_shader sh, const struct pl_color_map_params *params,
     const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4])
 {
-    shader_color_map_ex(sh,params,args,curve,peak,rect);
+    shader_color_map_ex(sh,params,args,curve,peak,rect,0);
 }
 
 void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
                             const struct pl_color_map_args *args)
 {
-    shader_color_map_ex(sh, params, args, NULL, NULL, NULL);
+    shader_color_map_ex(sh, params, args, NULL, NULL, NULL, 0);
 }
 
 // Backwards compatibility wrapper around `pl_shader_color_map_ex`
