@@ -369,6 +369,9 @@ struct pass_state {
     void *tmp;
     pl_renderer rr;
     const struct pl_render_params *params;
+    const struct pl_cb1_luminance_curve *cb1_curve;
+    pl_buf studio_peak;
+    const float *studio_peak_rect;
     struct pl_render_info info; // for info callback
     float cb1_active_rows[2];
 
@@ -1853,6 +1856,11 @@ static pl_shader sample_el(struct pass_state *pass, const struct pl_frame *el)
 }
 #endif // PL_HAVE_DOVI
 
+unsigned pl_cb1_curve_abi(void)
+{
+    return PL_CB1_CURVE_ABI;
+}
+
 unsigned pl_cb1_fel_filter_abi(void)
 {
     return PL_CB1_FEL_FILTER_API;
@@ -1920,7 +1928,8 @@ static bool pass_read_dovi_reference(struct pass_state *pass)
     }
     pl_tex luma_el=NULL;
     const struct pl_frame *el=image->enhancement_layer;
-    bool resize=data->residual && el && el->crop.x1*2==w && el->crop.y1*2==h;
+    bool resize=data->residual && data->el_filter==PL_CB1_DOVI_EL_MASTER &&
+        el && el->crop.x1*2==w && el->crop.y1*2==h;
     for (int c=0;c<2;c++) {
         pl_fmt fmt=pl_find_fmt(pass->rr->gpu,PL_FMT_FLOAT,c?2:1,32,32,
                               PL_FMT_CAP_RENDERABLE|PL_FMT_CAP_SAMPLEABLE);
@@ -2772,13 +2781,13 @@ static void pass_convert_colors(struct pass_state *pass)
         sh = img_sh(pass, img); // `get_feature_map` dispatches previous shader
 
         // current -> target
-        pl_shader_color_map_ex(sh, params->color_map_params, pl_color_map_args(
+        pl_shader_color_map_cb1_curve_peak(sh, params->color_map_params, pl_color_map_args(
             .src           = src_csp,
             .dst           = target_csp,
             .prelinearized = prelinearized,
             .state         = &rr->tone_map_state,
             .feature_map   = feature_map,
-        ));
+        ), pass->cb1_curve, pass->studio_peak, pass->studio_peak_rect);
 
         if (target->icc)
             pl_icc_encode(sh, target->icc, &rr->icc_state[ICC_TARGET]);
@@ -4109,7 +4118,8 @@ fix_params(struct pl_render_params *out, const struct pl_render_params *params)
 
 static bool render_image(pl_renderer rr, const struct pl_frame *pimage,
                      const struct pl_frame *ptarget,
-                     const struct pl_render_params *params, int active_y0, int active_y1)
+                     const struct pl_render_params *params, int active_y0, int active_y1,
+                     const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4])
 {
     struct pl_render_params fixed;
     params = fix_params(&fixed, params);
@@ -4125,6 +4135,9 @@ static bool render_image(pl_renderer rr, const struct pl_frame *pimage,
         .target = *ptarget,
         .info.stage = PL_RENDER_STAGE_FRAME,
         .cb1_active_rows = {active_y0, active_y1},
+        .cb1_curve = curve,
+        .studio_peak = peak,
+        .studio_peak_rect = rect,
     };
 
     if (!pass_init(&pass, true))
@@ -4162,7 +4175,27 @@ unsigned pl_cb1_chroma_filter_abi(void)
 bool pl_render_image(pl_renderer rr, const struct pl_frame *image,
                      const struct pl_frame *target, const struct pl_render_params *params)
 {
-    return render_image(rr, image, target, params, 0, 0);
+    return render_image(rr, image, target, params, 0, 0, NULL, NULL, NULL);
+}
+
+bool pl_render_image_cb1_curve(pl_renderer rr, const struct pl_frame *image,
+                     const struct pl_frame *target, const struct pl_render_params *params,
+                     const struct pl_cb1_luminance_curve *curve)
+{
+    // A user conversion LUT owns the complete transfer. Preserve that
+    // contract and reject an ambiguous request instead of dropping the curve.
+    if (curve && (!image || !target || (params && params->lut) || image->lut || target->lut))
+        return false;
+    return render_image(rr, image, target, params, 0, 0, curve, NULL, NULL);
+}
+
+bool pl_render_image_cb1_curve_peak(pl_renderer rr, const struct pl_frame *image,
+    const struct pl_frame *target, const struct pl_render_params *params,
+    const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4])
+{
+    if (!peak) return pl_render_image_cb1_curve(rr,image,target,params,curve);
+    if (!image || !target || (params && params->lut) || image->lut || target->lut) return false;
+    return render_image(rr,image,target,params,0,0,curve,peak,rect);
 }
 
 bool pl_render_image_cb1_active_rows(pl_renderer rr, const struct pl_frame *image,
@@ -4177,7 +4210,7 @@ bool pl_render_image_cb1_active_rows(pl_renderer rr, const struct pl_frame *imag
         target->planes[0].texture->params.w != 3840 || target->planes[0].texture->params.h != 2160 ||
         active_y0 < 0 || active_y1 > 2160 || active_y0 >= active_y1)
         return false;
-    return render_image(rr, image, target, params, active_y0, active_y1);
+    return render_image(rr, image, target, params, active_y0, active_y1, NULL, NULL, NULL);
 }
 
 const struct pl_frame *pl_frame_mix_current(const struct pl_frame_mix *mix)

@@ -433,6 +433,8 @@ struct pl_render_params {
 #define pl_render_params(...) (&(struct pl_render_params) { PL_RENDER_DEFAULTS __VA_ARGS__ })
 PL_API extern const struct pl_render_params pl_render_fast_params;
 
+#define PL_CB1_CURVE_ABI ((14u << 16) | (unsigned)sizeof(struct pl_render_params))
+PL_API unsigned pl_cb1_curve_abi(void);
 PL_API unsigned pl_cb1_fel_filter_abi(void);
 
 // This contains the default/recommended options for reasonable image quality,
@@ -812,6 +814,16 @@ PL_API bool pl_render_image(pl_renderer rr, const struct pl_frame *image,
 // outside [active_y0, active_y1), including any subtitle/background composition.
 // Intermediate separable plane scalers may omit those rows. Active filtering
 // and the ordinary pl_render_image path are unchanged.
+// Render one image with a video-only luminance correction. The curve is
+// borrowed until return. Existing render parameter structs keep their ABI.
+PL_API bool pl_render_image_cb1_curve(pl_renderer rr, const struct pl_frame *image,
+                      const struct pl_frame *target, const struct pl_render_params *params,
+                      const struct pl_cb1_luminance_curve *curve);
+
+PL_API bool pl_render_image_cb1_curve_peak(pl_renderer rr, const struct pl_frame *image,
+    const struct pl_frame *target, const struct pl_render_params *params,
+    const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4]);
+
 PL_API bool pl_render_image_cb1_active_rows(pl_renderer rr, const struct pl_frame *image,
                             const struct pl_frame *target,
                             const struct pl_render_params *params, int active_y0, int active_y1);

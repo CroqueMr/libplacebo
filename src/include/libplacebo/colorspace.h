@@ -135,12 +135,16 @@ struct pl_cb1_dovi_component {
     int64_t poly[8][3], constant[8], mmr[8][3][7];
 };
 
-#define PL_HAVE_CB1_MASTER_REFERENCE 1
+#define PL_HAVE_CB1_MASTER_REFERENCE 2
+enum pl_cb1_dovi_el_filter {
+    PL_CB1_DOVI_EL_MASTER, PL_CB1_DOVI_EL_BILINEAR, PL_CB1_DOVI_EL_PREFILTERED
+};
 struct pl_cb1_dovi_reference {
     // 1: original layout; 2: exact paired-row intermediate.
     uint32_t contract;
     uint8_t bl_depth, el_depth, output_depth, denom;
     bool residual;
+    enum pl_cb1_dovi_el_filter el_filter;
     struct pl_cb1_dovi_component comp[3];
     struct {
         uint16_t offset;

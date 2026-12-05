@@ -54,6 +54,7 @@ endif
 ### Common source files
 headers = [
   'cache.h',
+  'cb1_processing.h',
   'colorspace.h',
   'common.h',
   'compositor.h',

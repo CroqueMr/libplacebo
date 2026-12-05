@@ -310,6 +310,62 @@ static bool reference_planes(pl_shader sh, const struct pl_frame *frame,
     return raw[0] && raw[1] && raw[2];
 }
 
+bool pl_cb1_dovi_reference_prefiltered_supported(const struct pl_frame *frame,
+    unsigned depth,int width,int height)
+{
+    if(!frame || depth!=10 || width<=0 || height<=0 || frame->num_planes!=1 ||
+       frame->field!=PL_FIELD_NONE || frame->rotation || frame->crop.x0 || frame->crop.y0 ||
+       frame->crop.x1!=width || frame->crop.y1!=height ||
+       frame->repr.bits.color_depth!=10 || frame->repr.bits.sample_depth!=16 ||
+       frame->repr.bits.bit_shift!=6)return false;
+    const struct pl_plane *plane=&frame->planes[0];pl_tex tex=plane->texture;
+    if(!tex || !tex->params.sampleable || tex->params.d ||
+       tex->params.w<width || tex->params.h<height || plane->components!=3 ||
+       plane->component_mapping[0]!=1 || plane->component_mapping[1]!=0 ||
+       plane->component_mapping[2]!=2 || tex->params.format->type!=PL_FMT_UNORM ||
+       tex->params.format->num_components!=4)return false;
+    for(int c=0;c<3;c++)if(tex->params.format->component_depth[c]!=16)return false;
+    return true;
+}
+
+/* Source code values, not normalized colour samples. VPP may retain fractional
+ * codes in the six low bits; round only at the input to NLQ. */
+static bool reference_prefiltered_el(pl_shader sh,const struct pl_frame *frame,
+    int width,int height,bool top_left,ident_t raw[3])
+{
+    if(!pl_cb1_dovi_reference_prefiltered_supported(frame,10,width,height))return false;
+    const struct pl_plane *plane=&frame->planes[0];pl_tex tex=plane->texture;
+    ident_t s=sh_bind(sh,tex,PL_TEX_ADDRESS_CLAMP,PL_TEX_SAMPLE_NEAREST,"ref_el_vpp",NULL,NULL,NULL);
+    if(!s)return false;
+    for(int lane=0;lane<3;lane++){
+        int c=plane->component_mapping[lane],channel=tex->params.format->sample_order[lane];
+        ident_t code=sh_fresh(sh,"ref_el_vpp_code");
+        GLSLH("uint "$"(ivec2 p){p=clamp(p,ivec2(0),ivec2(%d,%d));",code,width-1,height-1);
+        if(plane->flipped)GLSLH("p.y=%d-p.y;",height-1);
+        GLSLH("return uint(floor(texelFetch("$",p,0)[%d]*65535.0+0.5));}\n",s,channel);
+        raw[c]=sh_fresh(sh,"ref_el_vpp_sample");
+        if(!c)GLSLH("int "$"(ivec2 p){return int(min(("$"(p)+32u)>>6u,1023u));}\n",raw[c],code);
+        else if(top_left)GLSLH("int "$"(ivec2 p){return int(min(("$"(2*p)+32u)>>6u,1023u));}\n",raw[c],code);
+        else GLSLH("int "$"(ivec2 p){return int(min(("$"(2*p)+"$"(2*p+ivec2(0,1))+64u)>>7u,1023u));}\n",
+            raw[c],code,code);
+    }
+    return raw[0]&&raw[1]&&raw[2];
+}
+
+/* EL is co-sited horizontally and centred vertically relative to BL. Work
+ * in code units, with one rounding after the separable bilinear filter. */
+static ident_t reference_el_bilinear(pl_shader sh,ident_t source,bool chroma_top_left)
+{
+    ident_t sample=sh_fresh(sh,"ref_el_bilinear");
+    GLSLH("int "$"(ivec2 p){ivec2 a=p/2;bool even=(p.y&1)==0;int oy=even?-1:1;"
+          "int k=even?%d:%d;"
+          "int v0=(8-k)*"$"(a)+k*"$"(a+ivec2(0,oy));"
+          "if((p.x&1)==0)return (v0+4)>>3;"
+          "int v1=(8-k)*"$"(a+ivec2(1,0))+k*"$"(a+ivec2(1,oy));"
+          "return (v0+v1+8)>>4;}\n",sample,chroma_top_left?1:2,chroma_top_left?3:2,source,source,source,source);
+    return sample;
+}
+
 static ident_t reference_el_vertical(pl_shader sh, ident_t raw, bool chroma, bool packed_rows)
 {
     static const int luma[2][5]={{-3,29,111,-9,0},{0,-9,111,29,-3}};
@@ -459,8 +515,11 @@ static bool reference_grid(pl_shader sh, const struct pl_cb1_dovi_reference *dat
     if (!reference_planes(sh,image,data->bl_depth,raw,false)) return false;
     if (data->residual) {
         const struct pl_frame *enhancement=image->enhancement_layer;
-        if (!reference_planes(sh,enhancement,data->el_depth,el,false)) return false;
         int phase[2]={-1,-1};
+        if(data->el_filter==PL_CB1_DOVI_EL_PREFILTERED){
+            if(!pl_cb1_dovi_reference_prefiltered_supported(enhancement,data->el_depth,
+                image->crop.x1,image->crop.y1))return false;
+        }else if(!pl_cb1_dovi_reference_frame_supported(enhancement,data->el_depth))return false;
         for(int f=0;f<2;f++){
             const struct pl_frame *layer=f?enhancement:image;
             for(int p=0;p<layer->num_planes;p++)
@@ -468,20 +527,28 @@ static bool reference_grid(pl_shader sh, const struct pl_cb1_dovi_reference *dat
                     if(layer->planes[p].component_mapping[c]>0)
                         phase[f]=layer->planes[p].shift_y==-.5f;
         }
-        if(phase[0]!=phase[1])return false;
-        bool resize=enhancement->crop.x1*2==image->crop.x1 && enhancement->crop.y1*2==image->crop.y1;
-        if (!resize && (enhancement->crop.x1!=image->crop.x1 || enhancement->crop.y1!=image->crop.y1))
-            return false;
-        if (resize) {
-            if (!vertical) return false;
-            ident_t sampler=sh_bind(sh,vertical,PL_TEX_ADDRESS_CLAMP,PL_TEX_SAMPLE_NEAREST,
-                                    "ref_el_vertical",NULL,NULL,NULL);
-            if (!sampler) return false;
-            // A texture at source height stores both row phases in each texel.
-            bool packed_rows=vertical->params.h==enhancement->crop.y1/(chroma?2:1);
-            for (int c=chroma?1:0;c<(chroma?3:1);c++) {
-                el[c]=reference_el_horizontal(sh,vertical,sampler,chroma?c-1:0,
-                                               data->contract==2,packed_rows);
+        if(data->el_filter==PL_CB1_DOVI_EL_PREFILTERED){
+            if(data->el_depth!=10 || !reference_prefiltered_el(sh,enhancement,
+                image->crop.x1,image->crop.y1,phase[0]==1,el))return false;
+        }else{
+            if(data->el_filter!=PL_CB1_DOVI_EL_MASTER && data->el_filter!=PL_CB1_DOVI_EL_BILINEAR)return false;
+            if(!reference_planes(sh,enhancement,data->el_depth,el,false) || phase[0]!=phase[1])return false;
+            bool resize=enhancement->crop.x1*2==image->crop.x1 && enhancement->crop.y1*2==image->crop.y1;
+            if (!resize && (enhancement->crop.x1!=image->crop.x1 || enhancement->crop.y1!=image->crop.y1))
+                return false;
+            if(resize && data->el_filter==PL_CB1_DOVI_EL_BILINEAR){
+                for(int c=chroma?1:0;c<(chroma?3:1);c++)
+                    el[c]=reference_el_bilinear(sh,el[c],chroma && phase[0]==1);
+            }else if(resize){
+                if (!vertical) return false;
+                ident_t sampler=sh_bind(sh,vertical,PL_TEX_ADDRESS_CLAMP,PL_TEX_SAMPLE_NEAREST,
+                                        "ref_el_vertical",NULL,NULL,NULL);
+                if (!sampler) return false;
+                bool packed_rows=vertical->params.h==enhancement->crop.y1/(chroma?2:1);
+                for (int c=chroma?1:0;c<(chroma?3:1);c++) {
+                    el[c]=reference_el_horizontal(sh,vertical,sampler,chroma?c-1:0,
+                                                   data->contract==2,packed_rows);
+                }
             }
         }
     }
