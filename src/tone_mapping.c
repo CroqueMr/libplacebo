@@ -513,21 +513,21 @@ const struct pl_tone_map_function pl_tone_map_bt2390 = {
     .map = bt2390,
 };
 
-// PQ shoulder with the same unit-slope entry as BT.2390, generalised to
-// preserve a user anchor even at large source-to-display peak ratios.
-static float cb1_compression_pq(float x, float knee, float target, float peak)
+// Keep a unit-slope entry at the threshold and a small reserve past the
+// measured peak. The square-root shoulder spreads the highlight range.
+static float cb1_compression_nits(float x, float knee, float target, float peak)
 {
     if (peak <= target || x <= knee)
         return fminf(x, target);
     const float reserve = fminf(.02f * (target - knee), .25f * (peak - target));
-    const float top = target - reserve;
-    if (x >= peak) {
-        const float u = (x - peak) / (peak - knee);
-        return top + reserve * u * u / (u * u + 0.0625f);
-    }
+    const float height = (target - knee) - reserve;
     const float span = peak - knee;
-    const float t = (x - knee) / span;
-    return top - (top - knee) * powf(1 - t, span / (top - knee));
+    if (x <= peak) {
+        const float u = x - knee;
+        return knee + 2 * height * u / (height + sqrtf(height * height + 4 * (span - height) * u));
+    }
+    const float above = (x - peak) * height / (2 * span - height);
+    return target - reserve + reserve * above / (reserve + above);
 }
 
 float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
@@ -592,18 +592,14 @@ float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits)
     }
     if (nits <= m.dynamic.threshold_nits)
         return nits;
-    const float x = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits);
-    const float knee = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.dynamic.threshold_nits);
-    const float target = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.target_peak);
-    const float master = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.dynamic.fallback_peak);
-    const float fixed = cb1_compression_pq(x, knee, target, master);
-    float y = fixed;
-    if (m.source_peak > 0 && m.dynamic.strength > 0) {
-        const float peak = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.source_peak);
-        y = PL_MIX(fixed, cb1_compression_pq(x, knee, target, peak), m.dynamic.strength);
-    }
-    // Guard both the physical cap and compression-only against PQ rounding.
-    return fminf(fminf(m.target_peak, nits), pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, y));
+    const float knee = m.dynamic.threshold_nits, target = m.target_peak;
+    const float fixed = cb1_compression_nits(nits, knee, target, m.dynamic.fallback_peak);
+    if (m.source_peak <= 0 || m.dynamic.strength <= 0)
+        return fminf(fminf(target, nits), fixed);
+    const float scene = cb1_compression_nits(nits, knee, target, m.source_peak);
+    const float strength = m.dynamic.strength;
+    const float output = fixed * (1 - strength) + scene * strength;
+    return fminf(fminf(target, nits), output);
 }
 
 static void bt2446a(float *lut, const struct pl_tone_map_params *params)
