@@ -178,13 +178,13 @@ float pl_tone_map_sample(float x, const struct pl_tone_map_params *params)
     return x;
 }
 
-/* Fixed, luminance-only Annex B.2 with libplacebo's default knee. */
-float pl_cb1_st2094_10_sample(struct pl_cb1_hdr_mapping m, float nits, float black)
+float pl_cb1_mastered_mapping_sample(struct pl_cb1_hdr_mapping m, float nits, float black)
 {
     if (m.source_peak <= m.target_peak)
         return fminf(m.target_peak, fmaxf(black, nits));
     const struct pl_tone_map_params params = {
-        .function = &pl_tone_map_st2094_10,
+        .function = m.mode == PL_CB1_BASE_BT2446A ? &pl_tone_map_bt2446a :
+                    m.mode == PL_CB1_BASE_SDR_REFERENCE ? &pl_tone_map_spline : &pl_tone_map_st2094_10,
         .constants = {PL_TONE_MAP_CONSTANTS},
         .input_scaling = PL_HDR_PQ,
         .output_scaling = PL_HDR_PQ,
@@ -195,6 +195,12 @@ float pl_cb1_st2094_10_sample(struct pl_cb1_hdr_mapping m, float nits, float bla
     const float pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits);
     const float mapped = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pl_tone_map_sample(pq, &params));
     return fminf(m.target_peak, fmaxf(black, mapped));
+}
+
+float pl_cb1_st2094_10_sample(struct pl_cb1_hdr_mapping m, float nits, float black)
+{
+    m.mode = PL_CB1_BASE_ST2094_10;
+    return pl_cb1_mastered_mapping_sample(m, nits, black);
 }
 
 // Rescale from input-absolute to input-relative

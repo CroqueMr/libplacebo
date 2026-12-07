@@ -67,6 +67,7 @@ enum pl_cb1_base_mode {
     PL_CB1_BASE_DYNAMIC_COMPRESSION,
     PL_CB1_BASE_DYNAMIC_LIBPLACEBO,
     PL_CB1_BASE_ST2094_10,
+    PL_CB1_BASE_SDR_REFERENCE,
 };
 
 struct pl_cb1_dynamic_compression {
@@ -133,10 +134,17 @@ static inline bool pl_cb1_hdr_peak_expansion(struct pl_cb1_hdr_mapping m)
     return m.mode == PL_CB1_BASE_HDR && m.target_peak > 0 && !m.compressor.ratio;
 }
 
+static inline bool pl_cb1_mastered_base(enum pl_cb1_base_mode mode)
+{
+    return mode == PL_CB1_BASE_ST2094_10 || mode == PL_CB1_BASE_BT2446A ||
+           mode == PL_CB1_BASE_SDR_REFERENCE;
+}
+
 PL_API_BEGIN
 PL_API float pl_cb1_standard_mapping_sample(enum pl_cb1_base_mode mode, float nits);
 PL_API float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits);
 PL_API float pl_cb1_st2094_10_sample(struct pl_cb1_hdr_mapping m, float nits, float black);
+PL_API float pl_cb1_mastered_mapping_sample(struct pl_cb1_hdr_mapping m, float nits, float black);
 PL_API_END
 
 static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
@@ -158,7 +166,7 @@ static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
     if (m.dynamic.threshold_nits || m.dynamic.strength || m.dynamic.fallback_peak ||
         m.dynamic.scene_average || m.dynamic.adaptation_speed)
         return false;
-    if (m.mode == PL_CB1_BASE_ST2094_10)
+    if (pl_cb1_mastered_base(m.mode))
         return isfinite(m.source_peak) && m.source_peak > 0 && m.source_peak <= 10000 &&
             isfinite(m.target_peak) && m.target_peak >= 20 && m.target_peak <= 10000 &&
             !m.expansion_start && !m.compressor.ratio;
@@ -169,7 +177,6 @@ static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
         case PL_CB1_BASE_IDENTITY:
         case PL_CB1_BASE_SDR_EXPANSION: return m.target_peak >= 20 && m.target_peak <= 10000;
         case PL_CB1_BASE_BT2408: return m.target_peak == 203;
-        case PL_CB1_BASE_BT2446A: return m.target_peak == 100;
         case PL_CB1_BASE_BT2446A_INVERSE: return m.target_peak == 1000;
         default: return false;
         }
@@ -178,7 +185,7 @@ static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
         return !m.source_peak && !m.expansion_start && !m.compressor.ratio;
     return m.target_peak >= 20 && m.target_peak <= 10000 &&
         m.source_peak >= 0 && m.source_peak <= 10000 &&
-        (m.compressor.ratio ? !m.expansion_start && m.compressor.threshold_nits < m.target_peak :
+        (m.compressor.ratio ? !m.expansion_start && (m.source_peak > 0 || m.compressor.threshold_nits < m.target_peak) :
          m.expansion_start >= 0 && m.expansion_start < m.target_peak);
 }
 
@@ -188,19 +195,33 @@ static inline bool pl_cb1_hdr_mapping_active(struct pl_cb1_hdr_mapping m)
         (m.source_peak > m.expansion_start && m.target_peak > m.source_peak));
 }
 
+static inline float pl_cb1_compressor_drive(struct pl_cb1_hdr_mapping m, float nits)
+{
+    const float threshold = m.compressor.threshold_nits, knee = m.compressor.knee_stops;
+    float over;
+    if (!threshold) {
+        over = pl_cb1_black_compression_stops(nits, m.target_peak, knee);
+    } else {
+        const float stops = log2f(nits / threshold);
+        const float edge = stops + knee * .5f;
+        over = edge <= 0 ? 0 : edge < knee ? edge * edge / (2 * knee) : stops;
+    }
+    return nits * exp2f(-(1 - 1 / m.compressor.ratio) * over);
+}
+
 static inline float pl_cb1_hdr_mapping_sample(struct pl_cb1_hdr_mapping m, float nits)
 {
     if (!pl_cb1_hdr_mapping_active(m) || nits <= 0)
         return nits;
     if (pl_cb1_dynamic_mapping(m.mode))
         return pl_cb1_dynamic_compression_sample(m, nits);
-    if (m.mode == PL_CB1_BASE_ST2094_10)
-        return pl_cb1_st2094_10_sample(m, nits, 0);
+    if (pl_cb1_mastered_base(m.mode))
+        return pl_cb1_mastered_mapping_sample(m, nits, 0);
     if (m.mode == PL_CB1_BASE_IDENTITY)
         return fminf(nits, m.target_peak);
     if (m.mode == PL_CB1_BASE_SDR_EXPANSION)
         return pl_cb1_sdr_expansion_sample(nits, m.target_peak, 203);
-    if (m.mode == PL_CB1_BASE_BT2446A || pl_cb1_standard_sdr_expansion(m.mode))
+    if (pl_cb1_standard_sdr_expansion(m.mode))
         return pl_cb1_standard_mapping_sample(m.mode, nits);
     if (pl_cb1_hdr_peak_expansion(m)) {
         if (nits <= m.expansion_start)
@@ -216,17 +237,21 @@ static inline float pl_cb1_hdr_mapping_sample(struct pl_cb1_hdr_mapping m, float
         const float slope = 1 + 2 * (gain - reserve) / span;
         return m.target_peak - reserve / (1 + slope * (nits - m.source_peak) / reserve);
     }
-    const float threshold = m.compressor.threshold_nits, knee = m.compressor.knee_stops;
-    float over;
-    if (!threshold) {
-        over = pl_cb1_black_compression_stops(nits, m.target_peak, knee);
-    } else {
-        const float stops = log2f(nits / threshold);
-        const float edge = stops + knee * .5f;
-        over = edge <= 0 ? 0 : edge < knee ? edge * edge / (2 * knee) : stops;
-    }
-    const float compressed = nits * exp2f(-(1 - 1 / m.compressor.ratio) * over);
+    const float threshold = m.compressor.threshold_nits;
+    const float compressed = pl_cb1_compressor_drive(m, nits);
     const float shoulder = threshold + .65f * (m.target_peak - threshold);
+    if (m.source_peak > 0) {
+        // Fit the existing compressor's shoulder to the declared source range.
+        // Match the incoming slope at the join and reach the target at the master peak.
+        const float end = fminf(m.source_peak, m.target_peak);
+        const float drive = pl_cb1_compressor_drive(m, m.source_peak);
+        const float join = fminf(shoulder, .65f * fminf(drive, end));
+        if (compressed <= join)
+            return compressed;
+        const float t = fminf(1, (compressed - join) / (drive - join));
+        const float range = end - join;
+        return join + range * t / (t + (1 - t) * (range / (drive - join)));
+    }
     if (compressed <= shoulder)
         return compressed;
     const float span = m.target_peak - shoulder;
