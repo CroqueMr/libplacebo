@@ -2304,7 +2304,9 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
             const float pq = (float) i / (p->tone.lut_size - 1);
             const float input = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pq);
             const float corrected = pl_cb1_source_tone_nits(&p->source_tone, input);
-            const float output = pl_cb1_hdr_mapping_sample(p->hdr_mapping, corrected);
+            const float output = p->hdr_mapping.mode == PL_CB1_BASE_ST2094_10 ?
+                pl_cb1_st2094_10_sample(p->hdr_mapping, corrected, black) :
+                pl_cb1_hdr_mapping_sample(p->hdr_mapping, corrected);
             values[i] = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, fmaxf(black, output));
         }
         return;

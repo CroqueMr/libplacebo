@@ -178,6 +178,25 @@ float pl_tone_map_sample(float x, const struct pl_tone_map_params *params)
     return x;
 }
 
+/* Fixed, luminance-only Annex B.2 with libplacebo's default knee. */
+float pl_cb1_st2094_10_sample(struct pl_cb1_hdr_mapping m, float nits, float black)
+{
+    if (m.source_peak <= m.target_peak)
+        return fminf(m.target_peak, fmaxf(black, nits));
+    const struct pl_tone_map_params params = {
+        .function = &pl_tone_map_st2094_10,
+        .constants = {PL_TONE_MAP_CONSTANTS},
+        .input_scaling = PL_HDR_PQ,
+        .output_scaling = PL_HDR_PQ,
+        .input_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.source_peak),
+        .output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, black),
+        .output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.target_peak),
+    };
+    const float pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits);
+    const float mapped = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pl_tone_map_sample(pq, &params));
+    return fminf(m.target_peak, fmaxf(black, mapped));
+}
+
 // Rescale from input-absolute to input-relative
 static inline float rescale_in(float x, const struct pl_tone_map_params *params)
 {

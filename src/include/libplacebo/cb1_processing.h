@@ -66,6 +66,7 @@ enum pl_cb1_base_mode {
     PL_CB1_BASE_BT2446A_INVERSE,
     PL_CB1_BASE_DYNAMIC_COMPRESSION,
     PL_CB1_BASE_DYNAMIC_LIBPLACEBO,
+    PL_CB1_BASE_ST2094_10,
 };
 
 struct pl_cb1_dynamic_compression {
@@ -135,6 +136,7 @@ static inline bool pl_cb1_hdr_peak_expansion(struct pl_cb1_hdr_mapping m)
 PL_API_BEGIN
 PL_API float pl_cb1_standard_mapping_sample(enum pl_cb1_base_mode mode, float nits);
 PL_API float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits);
+PL_API float pl_cb1_st2094_10_sample(struct pl_cb1_hdr_mapping m, float nits, float black);
 PL_API_END
 
 static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
@@ -156,6 +158,10 @@ static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
     if (m.dynamic.threshold_nits || m.dynamic.strength || m.dynamic.fallback_peak ||
         m.dynamic.scene_average || m.dynamic.adaptation_speed)
         return false;
+    if (m.mode == PL_CB1_BASE_ST2094_10)
+        return isfinite(m.source_peak) && m.source_peak > 0 && m.source_peak <= 10000 &&
+            isfinite(m.target_peak) && m.target_peak >= 20 && m.target_peak <= 10000 &&
+            !m.expansion_start && !m.compressor.ratio;
     if (m.mode != PL_CB1_BASE_HDR) {
         if (m.source_peak || m.expansion_start || m.compressor.ratio)
             return false;
@@ -188,6 +194,8 @@ static inline float pl_cb1_hdr_mapping_sample(struct pl_cb1_hdr_mapping m, float
         return nits;
     if (pl_cb1_dynamic_mapping(m.mode))
         return pl_cb1_dynamic_compression_sample(m, nits);
+    if (m.mode == PL_CB1_BASE_ST2094_10)
+        return pl_cb1_st2094_10_sample(m, nits, 0);
     if (m.mode == PL_CB1_BASE_IDENTITY)
         return fminf(nits, m.target_peak);
     if (m.mode == PL_CB1_BASE_SDR_EXPANSION)
