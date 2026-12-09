@@ -8,6 +8,14 @@
 #include <stdint.h>
 #include <libplacebo/common.h>
 
+#define PL_CB1_SCOPE_WIDTH 96
+#define PL_CB1_SCOPE_HEIGHT 54
+#define PL_CB1_SCOPE_PIXELS (PL_CB1_SCOPE_WIDTH * PL_CB1_SCOPE_HEIGHT)
+#define PL_CB1_SCOPE_RGB_START (768 + 2 * PL_CB1_SCOPE_PIXELS)
+#define PL_CB1_SCOPE_MATRIX_START (PL_CB1_SCOPE_RGB_START + 2 * PL_CB1_SCOPE_PIXELS)
+#define PL_CB1_SCOPE_MATRIX_READY (PL_CB1_SCOPE_MATRIX_START + 2 * 9)
+#define PL_CB1_SCOPE_WORDS (PL_CB1_SCOPE_MATRIX_READY + 2)
+
 /* Principal HDR-to-SDR mapping. Threshold and knee use the source domain. */
 struct pl_cb1_compressor {
     float threshold_nits, ratio, knee_stops;
