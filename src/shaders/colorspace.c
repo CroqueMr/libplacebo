@@ -3479,7 +3479,13 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
     bool need_tone_map = creative || compression || mapping || correction || !pl_tone_map_params_noop(&tone) ||
                          dt_exposure != 1.0f ||
                          (explicit_tone && (tone.input_min > 0 || shaped));
-    bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
+    // IPT intensity compression can leave saturated highlights outside the SDR
+    // target volume even when the source and destination primaries match.
+    const bool fixed_sdr = src.transfer == PL_COLOR_TRC_PQ &&
+        (dst.transfer == PL_COLOR_TRC_GAMMA22 || dst.transfer == PL_COLOR_TRC_GAMMA24) &&
+        (pl_cb1_mastered_base(hdr_mapping.mode) || hdr_mapping.compressor.ratio > 0) &&
+        gamut.function == &pl_cb1_gamut_map_perceptual;
+    bool need_gamut_map = fixed_sdr || !pl_gamut_map_params_noop(&gamut);
     bool cb1_direct_rgb_output = cb1_neutral_cm29 && !creative && !compression && !mapping && !correction &&
                                  !need_gamut_map && src.primaries == dst.primaries;
 
