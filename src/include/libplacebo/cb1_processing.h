@@ -68,14 +68,18 @@ enum pl_cb1_base_mode {
     PL_CB1_BASE_DYNAMIC_LIBPLACEBO,
     PL_CB1_BASE_ST2094_10,
     PL_CB1_BASE_SDR_REFERENCE,
+    PL_CB1_BASE_DYNAMIC_EXPANSION,
+    PL_CB1_BASE_DYNAMIC_ADAPTIVE_HDR,
 };
 
 struct pl_cb1_dynamic_compression {
     float threshold_nits, strength, fallback_peak, scene_average;
 #ifdef __cplusplus
     float adaptation_speed = 0.0f;
+    bool limit_highlights = false;
 #else
     float adaptation_speed;
+    bool limit_highlights;
 #endif
 };
 
@@ -108,9 +112,20 @@ PL_API float pl_cb1_update_scene_peak_with_speed(struct pl_cb1_scene_peak *state
     const uint32_t bins[PL_CB1_DYNAMIC_BINS], float speed);
 PL_API_END
 
+static inline bool pl_cb1_dynamic_expansion_mapping(enum pl_cb1_base_mode mode)
+{
+    return mode == PL_CB1_BASE_DYNAMIC_EXPANSION || mode == PL_CB1_BASE_DYNAMIC_ADAPTIVE_HDR;
+}
+
 static inline bool pl_cb1_dynamic_mapping(enum pl_cb1_base_mode mode)
 {
-    return mode == PL_CB1_BASE_DYNAMIC_COMPRESSION || mode == PL_CB1_BASE_DYNAMIC_LIBPLACEBO;
+    return mode == PL_CB1_BASE_DYNAMIC_COMPRESSION || mode == PL_CB1_BASE_DYNAMIC_LIBPLACEBO ||
+           pl_cb1_dynamic_expansion_mapping(mode);
+}
+
+static inline bool pl_cb1_mapping_limits_output(struct pl_cb1_hdr_mapping m)
+{
+    return !pl_cb1_dynamic_expansion_mapping(m.mode) || m.dynamic.limit_highlights;
 }
 
 #define PL_CB1_SDR_SUPERWHITE_NITS 122.976959f
@@ -143,6 +158,7 @@ static inline bool pl_cb1_mastered_base(enum pl_cb1_base_mode mode)
 PL_API_BEGIN
 PL_API float pl_cb1_standard_mapping_sample(enum pl_cb1_base_mode mode, float nits);
 PL_API float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits);
+PL_API float pl_cb1_dynamic_expansion_sample(struct pl_cb1_hdr_mapping m, float nits);
 PL_API float pl_cb1_st2094_10_sample(struct pl_cb1_hdr_mapping m, float nits, float black);
 PL_API float pl_cb1_mastered_mapping_sample(struct pl_cb1_hdr_mapping m, float nits, float black);
 PL_API_END
@@ -154,7 +170,14 @@ static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
     if (pl_cb1_dynamic_mapping(m.mode))
         return m.target_peak >= 20 && m.target_peak <= 10000 &&
             m.source_peak >= 0 && m.source_peak <= 10000 &&
-            !m.expansion_start && m.dynamic.fallback_peak > 0 && m.dynamic.fallback_peak <= 10000 &&
+            (pl_cb1_dynamic_expansion_mapping(m.mode) ?
+                (m.expansion_start >= 0 && m.expansion_start <= 1 &&
+                 !m.dynamic.threshold_nits &&
+                 (m.mode != PL_CB1_BASE_DYNAMIC_ADAPTIVE_HDR ||
+                  (!m.expansion_start && !m.dynamic.limit_highlights &&
+                   m.dynamic.strength == 1))) :
+                (!m.expansion_start && !m.dynamic.limit_highlights)) &&
+            m.dynamic.fallback_peak > 0 && m.dynamic.fallback_peak <= 10000 &&
             !m.compressor.ratio && m.dynamic.threshold_nits >= 0 &&
             m.dynamic.threshold_nits < m.target_peak &&
             m.dynamic.strength >= 0 && m.dynamic.strength <= 1 &&
@@ -164,7 +187,7 @@ static inline bool pl_cb1_hdr_mapping_valid(struct pl_cb1_hdr_mapping m)
             (m.mode != PL_CB1_BASE_DYNAMIC_LIBPLACEBO ||
              (!m.dynamic.threshold_nits && m.dynamic.strength == 1));
     if (m.dynamic.threshold_nits || m.dynamic.strength || m.dynamic.fallback_peak ||
-        m.dynamic.scene_average || m.dynamic.adaptation_speed)
+        m.dynamic.scene_average || m.dynamic.adaptation_speed || m.dynamic.limit_highlights)
         return false;
     if (pl_cb1_mastered_base(m.mode))
         return isfinite(m.source_peak) && m.source_peak > 0 && m.source_peak <= 10000 &&
@@ -213,6 +236,8 @@ static inline float pl_cb1_hdr_mapping_sample(struct pl_cb1_hdr_mapping m, float
 {
     if (!pl_cb1_hdr_mapping_active(m) || nits <= 0)
         return nits;
+    if (pl_cb1_dynamic_expansion_mapping(m.mode))
+        return pl_cb1_dynamic_expansion_sample(m, nits);
     if (pl_cb1_dynamic_mapping(m.mode))
         return pl_cb1_dynamic_compression_sample(m, nits);
     if (pl_cb1_mastered_base(m.mode))

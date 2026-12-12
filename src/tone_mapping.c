@@ -609,6 +609,93 @@ float pl_cb1_update_scene_peak_with_speed(struct pl_cb1_scene_peak *state,
     return state->mapped_nits;
 }
 
+static float cb1_expansion_smoothstep(float low, float high, float value)
+{
+    const float t = PL_CLAMP((value - low) / (high - low), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Finish the shoulder at the measured peak without moving the lower curve.
+static float cb1_expansion_anchor_peak(float nits, float mapped, float peak,
+                                      float target, float strength)
+{
+    if (strength <= 0.0f || peak >= target)
+        return mapped;
+    if (nits >= peak && strength == 1.0f)
+        return target;
+    // The correction shrinks to zero width as the source approaches the target.
+    const float knee = peak - fminf(0.20f * peak, target - peak);
+    const float weight = cb1_expansion_smoothstep(knee, peak, nits) * strength;
+    return fminf(target, mapped + (target - mapped) * weight);
+}
+
+static float cb1_custom_expansion_sample(struct pl_cb1_hdr_mapping m, float nits)
+{
+    const float scene_peak = m.source_peak, target = m.target_peak;
+    float base = nits;
+    if (m.dynamic.limit_highlights) {
+        const float peak = scene_peak > 0.0f ? scene_peak : m.dynamic.fallback_peak;
+        const float knee = 0.5f * target;
+        if (peak > target && nits > knee) {
+            const float above = nits - knee;
+            const float rolloff = 1.0f / (target - knee) - 1.0f / (peak - knee);
+            base = knee + above / (1.0f + above * rolloff);
+        }
+        base = fminf(base, target);
+    }
+
+    const float start = m.expansion_start * m.dynamic.fallback_peak;
+    if (scene_peak <= start || scene_peak <= 100.0f || base <= start || base >= target ||
+        m.dynamic.strength <= 0.0f)
+        return base;
+
+    // Keep the toe anchored as scene peaks move. A minimum width also keeps
+    // starts near the mastering or output peak from collapsing the ramp.
+    const float end = fminf(m.dynamic.fallback_peak, target);
+    const float width = fmaxf(end - start, 0.125f * end);
+    const float scene = cb1_expansion_smoothstep(start, start + 0.5f * width, scene_peak) *
+        cb1_expansion_smoothstep(100.0f, 400.0f, scene_peak);
+    const float balance = cb1_expansion_smoothstep(.04f, .30f, m.dynamic.scene_average / scene_peak);
+    const float ramp = cb1_expansion_smoothstep(start, start + width, base);
+    const float gain = powf(ramp, 1.0f + 0.5f * balance) * scene;
+    // Keep the unanchored part of the expansion below the display peak.
+    const float mapped = base + 0.95f * (target - base) * gain;
+    const float finish = cb1_expansion_smoothstep(start + 0.75f * width, start + width, scene_peak) * scene;
+    const float expanded = cb1_expansion_anchor_peak(base, mapped, scene_peak, target, finish);
+    return PL_MIX(base, expanded, m.dynamic.strength);
+}
+
+float pl_cb1_dynamic_expansion_sample(struct pl_cb1_hdr_mapping m, float nits)
+{
+    if (m.mode == PL_CB1_BASE_DYNAMIC_EXPANSION)
+        return cb1_custom_expansion_sample(m, nits);
+
+    const float peak = m.source_peak, target = m.target_peak;
+    const float master = fmaxf(peak, m.dynamic.fallback_peak);
+    const float start = 10.0f;
+    if (nits <= start || peak <= 100.0f || nits >= target)
+        return nits;
+    const float reference = fminf(master, fmaxf(100.0f, peak));
+
+    // Neutral-trim legacy expansion, projected onto the current scene.
+    const float balance = cb1_expansion_smoothstep(.04f, .30f, m.dynamic.scene_average / peak);
+    const float exponent = 2.0f + 2.0f * balance;
+    const float position = fminf(1.0f, (nits - start) / (reference - start));
+    const float highlights = fmaxf(0.0f, target - reference) * powf(position, exponent);
+    const float u = fminf(1.0f, (nits - start) / (master - start));
+    const float midtones = (1.0f - cb1_expansion_smoothstep(master, 1.5f * master, target)) *
+        (1.0f - .5f * balance) * .12f * (master - start) * 16.0f * u * u * (1.0f - u) * (1.0f - u);
+    const float scene = cb1_expansion_smoothstep(100.0f, 400.0f, peak);
+    const float gain = scene * (highlights + midtones) * m.dynamic.strength;
+    const float room = target - nits, knee = .9f * room;
+    float mapped = nits + gain;
+    if (gain > knee) {
+        const float tail = gain - knee, shoulder = .1f * room;
+        mapped = nits + knee + shoulder * tail / (shoulder + tail);
+    }
+    return cb1_expansion_anchor_peak(nits, mapped, peak, target, scene * scene);
+}
+
 float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits)
 {
     if (m.mode == PL_CB1_BASE_DYNAMIC_LIBPLACEBO) {
