@@ -1388,7 +1388,7 @@ struct sh_color_map_obj {
     // Tone map state
     struct {
         struct pl_tone_map_params params;
-        float cb1_shape[3], shadow_offset;
+        float cb1_shape[3], shadow_offset, mid_bias;
         struct pl_tone_map_params reference;
         struct pl_cb1_luminance_curve authored, correction, uploaded;
         float exposure;                     // last dynamic-target exposure
@@ -2103,7 +2103,7 @@ static void visualize_gamut_map(pl_shader sh, pl_rect2df rc,
 
 struct tone_lut_params {
     struct pl_tone_map_params tone;
-    float shape[3], shadow_offset;
+    float shape[3], shadow_offset, mid_bias;
     struct pl_cb1_luminance_curve correction;
     float exposure;
     unsigned mapping;
@@ -2334,16 +2334,32 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
     } else {
         pl_tone_map_generate(data, &p->tone);
         shift_expert_shadows(values, p);
-        if (!p->correction.count && !p->shape[0] && !p->shape[1] && !p->shape[2])
+        if (!p->correction.count && !p->shape[0] && !p->shape[1] && !p->shape[2] && !p->mid_bias)
             return;
     }
     const double low = p->tone.output_min, range = p->tone.output_max - low;
-    if (p->shape[0] || p->shape[1] || p->shape[2]) {
+    if (p->shape[0] || p->shape[1] || p->shape[2] || p->mid_bias) {
+        // Keep the original half-light pivot in the normalized output PQ domain.
+        double pivot = 0;
+        if (p->mid_bias) {
+            const float black = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->tone.output_min);
+            const float peak = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->tone.output_max);
+            pivot = (pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, (black + peak) * 0.5f) - low) / range;
+        }
         for (size_t i = 0; i < p->tone.lut_size; i++) {
             const double x = (values[i] - low) / range, y = 1 - x;
             const double bend = p->shape[1]*y + p->shape[0]*x - 4*p->shape[2]*x*y;
             // Fixed endpoints/tangents guarantee a monotonic shaped curve.
-            values[i] = low + range * (x + x*x*y*y*bend);
+            double z = x + x*x*y*y*bend;
+            if (p->mid_bias && pivot > 0 && pivot < 1) {
+                // Unit slope at both endpoints, 1 + bias at the pivot.
+                // (1-u)^3 * (1-5u) stays in [-0.216, 1] on either side.
+                const double d = z - pivot;
+                const double u = fabs(d) / (d < 0 ? pivot : 1 - pivot);
+                const double w = (1 - u) * (1 - u);
+                z += p->mid_bias * d * w*w;
+            }
+            values[i] = low + range * z;
         }
     }
     if (p->correction.count) {
@@ -2938,7 +2954,7 @@ unsigned pl_cb1_expert_tone_abi(void)
 static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
                                const struct pl_color_map_args *args,
                                const struct pl_cb1_luminance_curve *authored, pl_buf studio_peak, const float rect[4],
-                               float shadow_offset)
+                               float shadow_offset, float mid_bias)
 {
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         return;
@@ -3007,7 +3023,11 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         SH_FAIL(sh, "CB1 luminance curve requires its own tone-mapping state");
         return;
     }
-    bool shaped = false;
+    if (!isfinite(mid_bias) || mid_bias < -0.5f || mid_bias > 1.0f) {
+        SH_FAIL(sh, "Invalid CB1 Expert mid contrast");
+        return;
+    }
+    bool shaped = mid_bias != 0;
     for (int i = 0; i < 3; i++) {
         if (!isfinite(args->cb1_tone_shape[i]) || fabsf(args->cb1_tone_shape[i]) > 1) {
             SH_FAIL(sh, "Invalid explicit CB1 Expert curve control");
@@ -3553,7 +3573,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
             struct tone_lut_params lut_params = {.tone=tone,.exposure=dt_exposure,.valid=&valid,
                 .mapping=mapping,.mastering_peak=mastering_peak,.reference_white=reference_white,
                 .target_peak=requested_target,.compressor=compressor,.hdr_mapping=hdr_mapping,
-                .source_tone=source_tone,.shadow_offset=shadow_offset};
+                .source_tone=source_tone,.shadow_offset=shadow_offset,.mid_bias=mid_bias};
             if (correction)
                 lut_params.correction = *correction;
             memcpy(lut_params.shape, args->cb1_tone_shape, sizeof(lut_params.shape));
@@ -3577,7 +3597,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                               !cb1_curve_equal(&obj->tone.uploaded, &lut_params.correction) ||
                               (correction && obj->tone.exposure != dt_exposure) ||
                               memcmp(lut_params.shape, obj->tone.cb1_shape, sizeof(lut_params.shape)) ||
-                              obj->tone.shadow_offset != shadow_offset,
+                              obj->tone.shadow_offset != shadow_offset || obj->tone.mid_bias != mid_bias,
                 .dynamic    = authored_lut || tone.input_avg > 0, // editing or dynamic metadata
                 .fill       = fill_tone_lut,
                 .priv       = &lut_params,
@@ -3598,6 +3618,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
             memcpy(obj->tone.cb1_shape, lut_params.shape, sizeof(lut_params.shape));
             obj->tone.exposure = dt_exposure;
             obj->tone.shadow_offset = shadow_offset;
+            obj->tone.mid_bias = mid_bias;
             if (!lut) {
                 SH_FAIL(sh, "Failed generating tone-mapping LUT!");
                 return;
@@ -3876,25 +3897,32 @@ void pl_shader_color_map_cb1_curve(pl_shader sh, const struct pl_color_map_param
                                    const struct pl_color_map_args *args,
                                    const struct pl_cb1_luminance_curve *curve)
 {
-    shader_color_map_ex(sh, params, args, curve, NULL, NULL, 0);
+    shader_color_map_ex(sh, params, args, curve, NULL, NULL, 0, 0);
 }
 
 void pl_shader_color_map_cb1_expert(pl_shader sh, const struct pl_color_map_params *params,
     const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, float shadow_offset)
 {
-    shader_color_map_ex(sh, params, args, curve, NULL, NULL, shadow_offset);
+    shader_color_map_ex(sh, params, args, curve, NULL, NULL, shadow_offset, 0);
+}
+
+void pl_shader_color_map_cb1_expert_mid_contrast(pl_shader sh,
+    const struct pl_color_map_params *params, const struct pl_color_map_args *args,
+    const struct pl_cb1_luminance_curve *curve, float shadow_offset, float mid_bias)
+{
+    shader_color_map_ex(sh, params, args, curve, NULL, NULL, shadow_offset, mid_bias);
 }
 
 void pl_shader_color_map_cb1_curve_peak(pl_shader sh, const struct pl_color_map_params *params,
     const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4])
 {
-    shader_color_map_ex(sh,params,args,curve,peak,rect,0);
+    shader_color_map_ex(sh,params,args,curve,peak,rect,0,0);
 }
 
 void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
                             const struct pl_color_map_args *args)
 {
-    shader_color_map_ex(sh, params, args, NULL, NULL, NULL, 0);
+    shader_color_map_ex(sh, params, args, NULL, NULL, NULL, 0, 0);
 }
 
 // Backwards compatibility wrapper around `pl_shader_color_map_ex`

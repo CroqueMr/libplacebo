@@ -549,6 +549,12 @@ PL_API void pl_shader_color_map_cb1_expert(pl_shader sh,
     const struct pl_color_map_params *params, const struct pl_color_map_args *args,
     const struct pl_cb1_luminance_curve *curve, float shadow_offset);
 
+// L8 mid-tone slope relative to unity, in [-0.5, 1]. Applied in the
+// existing Expert PQ LUT after the primary shape. Zero is neutral.
+PL_API void pl_shader_color_map_cb1_expert_mid_contrast(pl_shader sh,
+    const struct pl_color_map_params *params, const struct pl_color_map_args *args,
+    const struct pl_cb1_luminance_curve *curve, float shadow_offset, float mid_bias);
+
 PL_API void pl_shader_color_map_cb1_curve_peak(pl_shader sh, const struct pl_color_map_params *params,
     const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4]);
 
