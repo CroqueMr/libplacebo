@@ -2963,7 +2963,7 @@ void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
 
 static bool apply_target_processing(pl_shader sh, pl_shader_obj *state,
     const struct pl_cb1_processing *processing,struct pl_color_space *dst, pl_buf studio_peak,
-    const float rect[4], float creative_peak, bool dynamic_compression)
+    const float rect[4], float creative_peak, bool dynamic_compression, ident_t expansion_bound)
 {
     if (studio_peak)
         pl_shader_cb1_sample_peak(sh,studio_peak,pl_raw_primaries_get(dst->primaries),rect);
@@ -2974,7 +2974,11 @@ static bool apply_target_processing(pl_shader sh, pl_shader_obj *state,
             pl_raw_primaries_get(dst->primaries),domain,domain/PL_COLOR_SDR_WHITE,creative_peak))
         return false;
     if (dynamic_compression)
-        pl_shader_cb1_dynamic_cap(sh,creative_peak);
+        pl_shader_cb1_dynamic_cap(sh, creative_peak);
+    if (expansion_bound) {
+        GLSL("{float peak=max(max(color.r,color.g),max(color.b,1e-8));"
+             "color.rgb*=min(1.0,"$"/peak);}", expansion_bound);
+    }
     if (studio_peak)
         pl_shader_cb1_sample_output_peak(sh,studio_peak,pl_raw_primaries_get(dst->primaries),rect);
     return true;
@@ -3160,7 +3164,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         if (pl_cb1_processing_active(processing)) {
             if (!args->prelinearized)
                 pl_shader_linearize(sh,&src);
-            if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,0,false)) {
+            if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,0,false,0)) {
                 SH_FAIL(sh,"Failed CB1 display processing");
                 return;
             }
@@ -3491,6 +3495,16 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
 
     if (!args->prelinearized)
         pl_shader_linearize(sh, &src);
+
+    const bool dynamic = creative && pl_cb1_dynamic_mapping(hdr_mapping.mode);
+    const bool limits_output = pl_cb1_mapping_limits_output(hdr_mapping);
+    ident_t expansion_bound = 0;
+    if (dynamic && !limits_output) {
+        // Preserve highlights already above the expansion target, as in the direct Kodi shader.
+        expansion_bound = sh_fresh(sh, "cb1_expansion_bound");
+        GLSL("float "$"=max(max(color.r,max(color.g,color.b)),"$");",
+             expansion_bound, SH_FLOAT_DYN(hdr_mapping.target_peak / PL_COLOR_SDR_WHITE));
+    }
 
     // Preserve the neutral CM29 first-map clamp before any fast return.
     if (cb1_neutral_cm29 && !need_tone_map) {
@@ -3950,8 +3964,8 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
 
 done:
     if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,
-                                 creative ? hdr_mapping.target_peak : 0,
-                                 pl_cb1_dynamic_mapping(hdr_mapping.mode))) {
+                                 creative && limits_output ? hdr_mapping.target_peak : 0,
+                                 dynamic && limits_output, expansion_bound)) {
         SH_FAIL(sh,"Failed CB1 display processing");
         return;
     }
