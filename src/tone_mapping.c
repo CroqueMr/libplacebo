@@ -18,6 +18,7 @@
 #include <math.h>
 
 #include "common.h"
+#include <libplacebo/cb1_processing.h>
 
 #include <libplacebo/tone_mapping.h>
 
@@ -175,6 +176,31 @@ float pl_tone_map_sample(float x, const struct pl_tone_map_params *params)
     x = PL_CLAMP(x, fixed.output_min, fixed.output_max);
     x = pl_hdr_rescale(fixed.function->scaling, params->output_scaling, x);
     return x;
+}
+
+float pl_cb1_mastered_mapping_sample(struct pl_cb1_hdr_mapping m, float nits, float black)
+{
+    if (m.source_peak <= m.target_peak)
+        return fminf(m.target_peak, fmaxf(black, nits));
+    const struct pl_tone_map_params params = {
+        .function = m.mode == PL_CB1_BASE_BT2446A ? &pl_tone_map_bt2446a :
+                    m.mode == PL_CB1_BASE_SDR_REFERENCE ? &pl_tone_map_spline : &pl_tone_map_st2094_10,
+        .constants = {PL_TONE_MAP_CONSTANTS},
+        .input_scaling = PL_HDR_PQ,
+        .output_scaling = PL_HDR_PQ,
+        .input_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.source_peak),
+        .output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, black),
+        .output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, m.target_peak),
+    };
+    const float pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits);
+    const float mapped = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pl_tone_map_sample(pq, &params));
+    return fminf(m.target_peak, fmaxf(black, mapped));
+}
+
+float pl_cb1_st2094_10_sample(struct pl_cb1_hdr_mapping m, float nits, float black)
+{
+    m.mode = PL_CB1_BASE_ST2094_10;
+    return pl_cb1_mastered_mapping_sample(m, nits, black);
 }
 
 // Rescale from input-absolute to input-relative
@@ -511,6 +537,191 @@ const struct pl_tone_map_function pl_tone_map_bt2390 = {
     .param_max = 2.00,
     .map = bt2390,
 };
+
+// Keep a unit-slope entry at the threshold and a small reserve past the
+// measured peak. The square-root shoulder spreads the highlight range.
+static float cb1_compression_nits(float x, float knee, float target, float peak)
+{
+    if (peak <= target || x <= knee)
+        return fminf(x, target);
+    const float reserve = fminf(.02f * (target - knee), .25f * (peak - target));
+    const float height = (target - knee) - reserve;
+    const float span = peak - knee;
+    if (x <= peak) {
+        const float u = x - knee;
+        return knee + 2 * height * u / (height + sqrtf(height * height + 4 * (span - height) * u));
+    }
+    const float above = (x - peak) * height / (2 * span - height);
+    return target - reserve + reserve * above / (reserve + above);
+}
+
+float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
+                               const uint32_t bins[PL_CB1_DYNAMIC_BINS])
+{
+    return pl_cb1_update_scene_peak_with_speed(state, bins, 1.0f);
+}
+
+float pl_cb1_update_scene_peak_with_speed(struct pl_cb1_scene_peak *state,
+    const uint32_t bins[PL_CB1_DYNAMIC_BINS], float speed)
+{
+    uint64_t count = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++)
+        count += bins[i];
+    if (count < 32)
+        return state->mapped_nits;
+    const uint64_t top = count - count / 500;
+    uint64_t seen = 0;
+    float peak = 0, middle = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++) {
+        seen += bins[i];
+        if (!middle && seen >= count / 2)
+            middle = i;
+        if (seen >= top) {
+            peak = i;
+            break;
+        }
+    }
+    float coefficient = !state->mapped_nits ||
+        fabsf(middle - state->middle_bin) >= 16 ? 1 :
+        peak > state->peak_bin ? .50f : .20f;
+    // Scale the filter's time constant and keep cuts and the default exact.
+    if (coefficient < 1.0f && speed >= 0.5f && speed <= 2.0f && speed != 1.0f)
+        coefficient = 1.0f - powf(1.0f - coefficient, speed);
+    state->peak_bin += coefficient * (peak - state->peak_bin);
+    state->middle_bin = middle;
+    // Quantise only the published value to avoid regenerating a LUT for noise.
+    const float nits = exp2f((roundf(state->peak_bin) - 80.5f) / 8.0f);
+    state->mapped_nits = fminf(nits, 10000);
+    // Average in PQ, as in the libplacebo pivot. Reuse the peak histogram so
+    // both methods observe the same video region and require a single readback.
+    double sum = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++) {
+        if (bins[i]) {
+            const float nits = fminf(10000, exp2f(((float) i - 80.5f) / 8.0f));
+            sum += bins[i] * pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits);
+        }
+    }
+    const float average = sum / (count + bins[0]);
+    state->average_pq = PL_MIX(state->average_pq, average, coefficient);
+    // Keep scene noise from replacing a GPU LUT every time we sample.
+    state->average_nits = fminf(state->mapped_nits,
+        pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, roundf(state->average_pq * 256) / 256));
+    return state->mapped_nits;
+}
+
+static float cb1_expansion_smoothstep(float low, float high, float value)
+{
+    const float t = PL_CLAMP((value - low) / (high - low), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Finish the shoulder at the measured peak without moving the lower curve.
+static float cb1_expansion_anchor_peak(float nits, float mapped, float peak,
+                                      float target, float strength)
+{
+    if (strength <= 0.0f || peak >= target)
+        return mapped;
+    if (nits >= peak && strength == 1.0f)
+        return target;
+    // The correction shrinks to zero width as the source approaches the target.
+    const float knee = peak - fminf(0.20f * peak, target - peak);
+    const float weight = cb1_expansion_smoothstep(knee, peak, nits) * strength;
+    return fminf(target, mapped + (target - mapped) * weight);
+}
+
+static float cb1_custom_expansion_sample(struct pl_cb1_hdr_mapping m, float nits)
+{
+    const float scene_peak = m.source_peak, target = m.target_peak;
+    float base = nits;
+    if (m.dynamic.limit_highlights) {
+        const float peak = scene_peak > 0.0f ? scene_peak : m.dynamic.fallback_peak;
+        const float knee = 0.5f * target;
+        if (peak > target && nits > knee) {
+            const float above = nits - knee;
+            const float rolloff = 1.0f / (target - knee) - 1.0f / (peak - knee);
+            base = knee + above / (1.0f + above * rolloff);
+        }
+        base = fminf(base, target);
+    }
+
+    const float start = m.expansion_start * m.dynamic.fallback_peak;
+    if (scene_peak <= start || scene_peak <= 100.0f || base <= start || base >= target ||
+        m.dynamic.strength <= 0.0f)
+        return base;
+
+    // Keep the toe anchored as scene peaks move. A minimum width also keeps
+    // starts near the mastering or output peak from collapsing the ramp.
+    const float end = fminf(m.dynamic.fallback_peak, target);
+    const float width = fmaxf(end - start, 0.125f * end);
+    const float scene = cb1_expansion_smoothstep(start, start + 0.5f * width, scene_peak) *
+        cb1_expansion_smoothstep(100.0f, 400.0f, scene_peak);
+    const float balance = cb1_expansion_smoothstep(.04f, .30f, m.dynamic.scene_average / scene_peak);
+    const float ramp = cb1_expansion_smoothstep(start, start + width, base);
+    const float gain = powf(ramp, 1.0f + 0.5f * balance) * scene;
+    // Keep the unanchored part of the expansion below the display peak.
+    const float mapped = base + 0.95f * (target - base) * gain;
+    const float finish = cb1_expansion_smoothstep(start + 0.75f * width, start + width, scene_peak) * scene;
+    const float expanded = cb1_expansion_anchor_peak(base, mapped, scene_peak, target, finish);
+    return PL_MIX(base, expanded, m.dynamic.strength);
+}
+
+float pl_cb1_dynamic_expansion_sample(struct pl_cb1_hdr_mapping m, float nits)
+{
+    if (m.mode == PL_CB1_BASE_DYNAMIC_EXPANSION)
+        return cb1_custom_expansion_sample(m, nits);
+
+    const float peak = m.source_peak, target = m.target_peak;
+    const float master = fmaxf(peak, m.dynamic.fallback_peak);
+    const float start = 10.0f;
+    if (nits <= start || peak <= 100.0f || nits >= target)
+        return nits;
+    const float reference = fminf(master, fmaxf(100.0f, peak));
+
+    // Neutral-trim legacy expansion, projected onto the current scene.
+    const float balance = cb1_expansion_smoothstep(.04f, .30f, m.dynamic.scene_average / peak);
+    const float exponent = 2.0f + 2.0f * balance;
+    const float position = fminf(1.0f, (nits - start) / (reference - start));
+    const float highlights = fmaxf(0.0f, target - reference) * powf(position, exponent);
+    const float u = fminf(1.0f, (nits - start) / (master - start));
+    const float midtones = (1.0f - cb1_expansion_smoothstep(master, 1.5f * master, target)) *
+        (1.0f - .5f * balance) * .12f * (master - start) * 16.0f * u * u * (1.0f - u) * (1.0f - u);
+    const float scene = cb1_expansion_smoothstep(100.0f, 400.0f, peak);
+    const float gain = scene * (highlights + midtones) * m.dynamic.strength;
+    const float room = target - nits, knee = .9f * room;
+    float mapped = nits + gain;
+    if (gain > knee) {
+        const float tail = gain - knee, shoulder = .1f * room;
+        mapped = nits + knee + shoulder * tail / (shoulder + tail);
+    }
+    return cb1_expansion_anchor_peak(nits, mapped, peak, target, scene * scene);
+}
+
+float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits)
+{
+    if (m.mode == PL_CB1_BASE_DYNAMIC_LIBPLACEBO) {
+        const float peak = m.source_peak > 0 ? m.source_peak : m.dynamic.fallback_peak;
+        if (nits <= 0 || peak <= m.target_peak)
+            return fminf(nits, m.target_peak);
+        const struct pl_tone_map_params spline = {
+            .function = &pl_tone_map_spline, .constants = {PL_TONE_MAP_CONSTANTS},
+            .input_scaling = PL_HDR_NITS, .output_scaling = PL_HDR_NITS,
+            .input_min = 0.001f, .input_max = peak,
+            .input_avg = m.source_peak > 0 ? m.dynamic.scene_average : 0,
+            .output_min = 0.001f, .output_max = m.target_peak,
+        };
+        return pl_tone_map_sample(nits, &spline);
+    }
+    if (nits <= m.dynamic.threshold_nits)
+        return nits;
+    const float knee = m.dynamic.threshold_nits, target = m.target_peak;
+    const float fixed = cb1_compression_nits(nits, knee, target, m.dynamic.fallback_peak);
+    if (m.source_peak <= 0 || m.dynamic.strength <= 0)
+        return fminf(fminf(target, nits), fixed);
+    const float scene = cb1_compression_nits(nits, knee, target, m.source_peak);
+    const float strength = m.dynamic.strength;
+    const float output = fixed * (1 - strength) + scene * strength;
+    return fminf(fminf(target, nits), output);
+}
 
 static void bt2446a(float *lut, const struct pl_tone_map_params *params)
 {
