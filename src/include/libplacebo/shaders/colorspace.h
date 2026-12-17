@@ -478,6 +478,7 @@ struct pl_cb1_luminance_curve {
 // Source bounds after L3 and Highlight Clipping, before any display clamp.
 struct pl_cb1_cm4 {
     bool active;
+    bool has_scene_avg; // Distinguish a measured zero from an absent average.
     uint16_t min_pq, max_pq;
 };
 

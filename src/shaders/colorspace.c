@@ -2322,10 +2322,14 @@ static double cm4_contrast(const struct tone_lut_params *p, size_t i)
     const struct pl_tone_map_params *t = &p->tone;
     const double x = PL_MIX((double) t->input_min, t->input_max,
                             (double) i / (t->lut_size - 1));
-    const double d = x - t->input_avg;
-    const double span = d < 0 ?
-        t->input_avg - PL_MAX(t->input_min, p->cm4.min_pq / 4095.0) :
-        p->cm4.max_pq / 4095.0 - t->input_avg;
+    const double lo = PL_MAX(t->input_min, p->cm4.min_pq / 4095.0);
+    const double hi = p->cm4.max_pq / 4095.0;
+    if (hi <= lo)
+        return 0;
+    // At a boundary only the empty side collapses. Keep the opposite lobe.
+    const double avg = PL_CLAMP(t->input_avg, lo, hi);
+    const double d = x - avg;
+    const double span = d < 0 ? avg - lo : hi - avg;
     if (fabs(d) >= span)
         return 0;
     const double u = 1 - fabs(d) / span;
@@ -2395,9 +2399,7 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
     const double low = p->tone.output_min, range = p->tone.output_max - low;
     if (p->shape[0] || p->shape[1] || p->shape[2] || p->mid_bias) {
         const bool scene_contrast = p->cm4.active && p->mid_bias &&
-            p->tone.input_avg > p->tone.input_min &&
-            p->tone.input_avg > p->cm4.min_pq / 4095.0 &&
-            p->tone.input_avg < p->cm4.max_pq / 4095.0;
+            (p->cm4.has_scene_avg || p->tone.input_avg > 0);
         const double strength = scene_contrast ? cm4_contrast_limit(values, p) : 0;
         double pivot = 0;
         if (p->mid_bias && !scene_contrast) {
@@ -3742,6 +3744,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                               !cb1_curve_equal(&obj->tone.uploaded, &lut_params.correction) ||
                               (correction && obj->tone.exposure != dt_exposure) ||
                               obj->tone.cm4.active != lut_params.cm4.active ||
+                              obj->tone.cm4.has_scene_avg != lut_params.cm4.has_scene_avg ||
                               obj->tone.cm4.min_pq != lut_params.cm4.min_pq ||
                               obj->tone.cm4.max_pq != lut_params.cm4.max_pq ||
                               memcmp(lut_params.shape, obj->tone.cb1_shape, sizeof(lut_params.shape)) ||
