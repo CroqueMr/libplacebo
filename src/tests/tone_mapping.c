@@ -30,6 +30,30 @@ int main()
         .lut_size       = PL_ARRAY_SIZE(lut),
     };
 
+    struct pl_tone_map_params known = params;
+    known.function = &pl_tone_map_st2094_10;
+    known.input_max = 3500 / 4095.0f;
+    known.output_max = 3079 / 4095.0f;
+    for (int i = 0; i < 2; i++) {
+        known.input_min = known.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, i * 0.05f);
+        struct pl_tone_map_params missing = known;
+        known.input_avg_present = true;
+        REQUIRE(!pl_tone_map_params_equal(&known, &missing));
+        float near_black[PL_ARRAY_SIZE(lut)], unknown[PL_ARRAY_SIZE(lut)];
+        pl_tone_map_generate(lut, &known);
+        struct pl_tone_map_params next = known;
+        next.input_avg = 1 / 4095.0f;
+        pl_tone_map_generate(near_black, &next);
+        pl_tone_map_generate(unknown, &missing);
+        bool different = false;
+        for (int j = 0; j < PL_ARRAY_SIZE(lut); j++) {
+            REQUIRE_FEQ(lut[j], near_black[j], 1e-7);
+            different |= lut[j] != unknown[j];
+        }
+        REQUIRE(different);
+        known.input_avg_present = false;
+    }
+
     // Test regular tone-mapping
     params.input_min = pl_hdr_rescale(PL_HDR_NITS, params.input_scaling, 0.005);
     params.input_max = pl_hdr_rescale(PL_HDR_NITS, params.input_scaling, 1000.0);
