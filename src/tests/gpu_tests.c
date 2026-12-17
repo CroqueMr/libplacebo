@@ -600,6 +600,54 @@ static void pl_shader_tests(pl_gpu gpu)
         REQUIRE_FEQ(pq[0][0][2], 0.0f, 1e-6f);
     }
 
+    // A one-code step to either scene endpoint must keep the authored Mid trim.
+    {
+        pl_shader_obj state = NULL;
+        struct pl_tone_map_params tone = {
+            .function = &pl_tone_map_clip,
+            .constants = {PL_TONE_MAP_CONSTANTS},
+            .input_scaling = PL_HDR_PQ,
+            .output_scaling = PL_HDR_PQ,
+            .input_max = 3079 / 4095.0f,
+            .output_max = 3079 / 4095.0f,
+            .lut_size = 4096,
+        };
+        struct pl_color_map_args args = {
+            .src = pl_color_space_hdr10,
+            .dst = pl_color_space_hdr10,
+            .state = &state,
+            .cb1_tone_map = &tone,
+            .cb1_cm4 = {.active = true, .has_scene_avg = true, .max_pq = 3079},
+        };
+        for (int sign = -1; sign <= 1; sign += 2) {
+            for (int high = 0; high <= 1; high++) {
+                float samples[3];
+                for (int step = 0; step < (high ? 2 : 3); step++) {
+                    args.cb1_cm4.has_scene_avg = step != 2;
+                    tone.input_avg = (high ? 3078 + step : step == 0) / 4095.0f;
+                    sh = pl_dispatch_begin(dp);
+                    REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+                        .body = "color = vec4(0.5, 0.5, 0.5, 1.0);",
+                        .input = PL_SHADER_SIG_NONE,
+                        .output = PL_SHADER_SIG_COLOR,
+                    }));
+                    pl_shader_color_map_cb1_expert_mid_contrast(sh, NULL, &args, NULL,
+                                                                0, sign * 0.0625f);
+                    REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+                    float pq[FBO_H][FBO_W][4];
+                    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = pq)));
+                    samples[step] = pq[0][0][0];
+                }
+                REQUIRE_FEQ(samples[0], samples[1], 0.0002f);
+                REQUIRE(fabsf(samples[1] - 0.5f) > 0.0003f);
+                // Reuse the LUT state with the same zero but no scene measurement.
+                if (!high)
+                    REQUIRE(fabsf(samples[2] - samples[1]) > 0.0003f);
+            }
+        }
+        pl_shader_obj_destroy(&state);
+    }
+
     // Test scRGB. Mostly to make sure we output correct scale and out-of-gamut values.
     // BT.2020 LINEAR to scRGB with Display P3 display primaries.
     {
