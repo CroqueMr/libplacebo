@@ -475,6 +475,12 @@ struct pl_cb1_luminance_curve {
 #endif
 };
 
+// Source bounds after L3 and Highlight Clipping, before any display clamp.
+struct pl_cb1_cm4 {
+    bool active;
+    uint16_t min_pq, max_pq;
+};
+
 struct pl_color_map_args {
     // Input/output color space for the mapping.
     struct pl_color_space src;
@@ -510,9 +516,11 @@ struct pl_color_map_args {
     // Expert-only signed curve controls: slope, offset, power in [-1,1].
     // Zero is exactly neutral. Baked into the existing PQ LUT, not RGB SOP.
     float cb1_tone_shape[3];
+    // Interpret the signed coefficients as CM4 SOP deltas in normalized PQ.
+    struct pl_cb1_cm4 cb1_cm4;
 };
 
-#define PL_CB1_EXPERT_TONE_ABI ((1u << 16) | (unsigned)sizeof(struct pl_color_map_args))
+#define PL_CB1_EXPERT_TONE_ABI ((3u << 16) | (unsigned)sizeof(struct pl_color_map_args))
 PL_API unsigned pl_cb1_expert_tone_abi(void);
 
 #define pl_color_map_args(...) (&(struct pl_color_map_args) { __VA_ARGS__ })

@@ -1389,6 +1389,7 @@ struct sh_color_map_obj {
     struct {
         struct pl_tone_map_params params;
         float cb1_shape[3], shadow_offset, mid_bias;
+        struct pl_cb1_cm4 cm4;
         struct pl_tone_map_params reference;
         struct pl_cb1_luminance_curve authored, correction, uploaded;
         float exposure;                     // last dynamic-target exposure
@@ -2104,6 +2105,7 @@ static void visualize_gamut_map(pl_shader sh, pl_rect2df rc,
 struct tone_lut_params {
     struct pl_tone_map_params tone;
     float shape[3], shadow_offset, mid_bias;
+    struct pl_cb1_cm4 cm4;
     struct pl_cb1_luminance_curve correction;
     float exposure;
     unsigned mapping;
@@ -2294,6 +2296,52 @@ static void shift_expert_shadows(float *values, const struct tone_lut_params *p)
     }
 }
 
+// Keep black fixed. Positive gain needs headroom at the display ceiling,
+// but a negative gain moves away from that ceiling, even at source white.
+// The two shoulders join the authored curve with a continuous tangent.
+static double cm4_sop(double x, const float shape[3])
+{
+    if (x <= 0)
+        return 0;
+    x = PL_MIN(x, 1.0);
+    const double v = x * (1.0 + shape[0]) + shape[1];
+    const double y = v <= 0 ? 0 : shape[2] ? pow(v, 1.0 + shape[2]) : v;
+    const double d = y - x, half = 0.5 * x * (d > 0 ? 1 - x : 1);
+    return fabs(d) <= half ? y : x + copysign(half * (2 - half / fabs(d)), d);
+}
+
+// A cubic on each side of the scene mean. The trim sets the derivative
+// at the mean and has zero value and derivative at both scene bounds.
+static double cm4_contrast(const struct tone_lut_params *p, size_t i)
+{
+    const struct pl_tone_map_params *t = &p->tone;
+    const double x = PL_MIX((double) t->input_min, t->input_max,
+                            (double) i / (t->lut_size - 1));
+    const double d = x - t->input_avg;
+    const double span = d < 0 ?
+        t->input_avg - PL_MAX(t->input_min, p->cm4.min_pq / 4095.0) :
+        p->cm4.max_pq / 4095.0 - t->input_avg;
+    if (fabs(d) >= span)
+        return 0;
+    const double u = 1 - fabs(d) / span;
+    return p->mid_bias * d * u * u;
+}
+
+// The base curve can be very shallow under heavy compression. Reduce the
+// trim only when an adjacent LUT pair would reverse luminance ordering.
+static double cm4_contrast_limit(const float *values, const struct tone_lut_params *p)
+{
+    double strength = 1, prev = cm4_contrast(p, 0);
+    for (size_t i = 1; i < p->tone.lut_size; i++) {
+        const double next = cm4_contrast(p, i);
+        const double step = (double) values[i] - values[i - 1];
+        if (prev > next && step < strength * (prev - next))
+            strength = PL_MAX(0.0, step / (prev - next));
+        prev = next;
+    }
+    return strength;
+}
+
 static void fill_tone_lut(void *data, const struct sh_lut_params *params)
 {
     const struct tone_lut_params *p = params->priv;
@@ -2341,18 +2389,24 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
     }
     const double low = p->tone.output_min, range = p->tone.output_max - low;
     if (p->shape[0] || p->shape[1] || p->shape[2] || p->mid_bias) {
-        // Keep the original half-light pivot in the normalized output PQ domain.
+        const bool scene_contrast = p->cm4.active && p->mid_bias &&
+            p->tone.input_avg > p->tone.input_min &&
+            p->tone.input_avg > p->cm4.min_pq / 4095.0 &&
+            p->tone.input_avg < p->cm4.max_pq / 4095.0;
+        const double strength = scene_contrast ? cm4_contrast_limit(values, p) : 0;
         double pivot = 0;
-        if (p->mid_bias) {
+        if (p->mid_bias && !scene_contrast) {
+            // Keep the original half-light pivot in the normalized output PQ domain.
             const float black = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->tone.output_min);
             const float peak = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->tone.output_max);
             pivot = (pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, (black + peak) * 0.5f) - low) / range;
         }
         for (size_t i = 0; i < p->tone.lut_size; i++) {
-            const double x = (values[i] - low) / range, y = 1 - x;
+            const double delta = strength ? strength * cm4_contrast(p, i) : 0;
+            const double x = (values[i] + delta - low) / range, y = 1 - x;
             const double bend = p->shape[1]*y + p->shape[0]*x - 4*p->shape[2]*x*y;
             // Fixed endpoints/tangents guarantee a monotonic shaped curve.
-            double z = x + x*x*y*y*bend;
+            double z = p->cm4.active ? cm4_sop(x, p->shape) : x + x*x*y*y*bend;
             if (p->mid_bias && pivot > 0 && pivot < 1) {
                 // Unit slope at both endpoints, 1 + bias at the pivot.
                 // (1-u)^3 * (1-5u) stays in [-0.216, 1] on either side.
@@ -3091,6 +3145,11 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         SH_FAIL(sh, "Invalid CB1 Expert mid contrast");
         return;
     }
+    if (args->cb1_cm4.active && (!explicit_tone || args->cb1_cm4.max_pq > 4095 ||
+        args->cb1_cm4.min_pq > args->cb1_cm4.max_pq || fabsf(mid_bias) > 0.5f)) {
+        SH_FAIL(sh, "Invalid CB1 CM4 scene interval or contrast");
+        return;
+    }
     bool shaped = mid_bias != 0;
     for (int i = 0; i < 3; i++) {
         if (!isfinite(args->cb1_tone_shape[i]) || fabsf(args->cb1_tone_shape[i]) > 1) {
@@ -3656,6 +3715,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                 .source_tone=source_tone,.shadow_offset=shadow_offset,.mid_bias=mid_bias};
             if (correction)
                 lut_params.correction = *correction;
+            lut_params.cm4 = args->cb1_cm4;
             memcpy(lut_params.shape, args->cb1_tone_shape, sizeof(lut_params.shape));
             ident_t lut = sh_lut(sh, sh_lut_params(
                 .object     = &obj->tone.lut,
@@ -3676,6 +3736,9 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                                            reference_white != obj->tone.reference_white)) ||
                               !cb1_curve_equal(&obj->tone.uploaded, &lut_params.correction) ||
                               (correction && obj->tone.exposure != dt_exposure) ||
+                              obj->tone.cm4.active != lut_params.cm4.active ||
+                              obj->tone.cm4.min_pq != lut_params.cm4.min_pq ||
+                              obj->tone.cm4.max_pq != lut_params.cm4.max_pq ||
                               memcmp(lut_params.shape, obj->tone.cb1_shape, sizeof(lut_params.shape)) ||
                               obj->tone.shadow_offset != shadow_offset || obj->tone.mid_bias != mid_bias,
                 .dynamic    = authored_lut || tone.input_avg > 0, // editing or dynamic metadata
@@ -3695,6 +3758,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
             obj->tone.reference_white = reference_white;
             obj->tone.uploaded = lut_params.correction;
             obj->tone.params = tone;
+            obj->tone.cm4 = lut_params.cm4;
             memcpy(obj->tone.cb1_shape, lut_params.shape, sizeof(lut_params.shape));
             obj->tone.exposure = dt_exposure;
             obj->tone.shadow_offset = shadow_offset;
@@ -3733,10 +3797,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
             // The authored CB1 curve maps IPT intensity and keeps its chroma hull.
             // The upstream default maps each cone channel independently.
             GLSL("float i_orig = ipt.x; \n");
-            if (tone.input_max >= tone.output_max &&
-                params->contrast_recovery && args->feature_map)
-            {
-                sample_feature_map(sh, args->feature_map);
+            if (use_cr) {
                 GLSL("float ih = clamp(ipt.x, 0.0, 1.0); \n"
                      "float il = clamp(luma, 0.0, 1.0); \n"
                      "float detail = ih - il; \n"
