@@ -521,7 +521,7 @@ struct pl_color_map_args {
     struct pl_cb1_cm4 cb1_cm4;
 };
 
-#define PL_CB1_EXPERT_TONE_ABI ((3u << 16) | (unsigned)sizeof(struct pl_color_map_args))
+#define PL_CB1_EXPERT_TONE_ABI ((4u << 16) | (unsigned)sizeof(struct pl_color_map_args))
 PL_API unsigned pl_cb1_expert_tone_abi(void);
 
 #define pl_color_map_args(...) (&(struct pl_color_map_args) { __VA_ARGS__ })

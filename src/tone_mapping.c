@@ -57,6 +57,7 @@ bool pl_tone_map_params_equal(const struct pl_tone_map_params *a,
            a->input_min == b->input_min &&
            a->input_max == b->input_max &&
            a->input_avg == b->input_avg &&
+           a->input_avg_present == b->input_avg_present &&
            a->output_min == b->output_min &&
            a->output_max == b->output_max &&
            constants_equal(&a->constants, &b->constants) &&
@@ -269,7 +270,8 @@ static void st2094_pick_knee(float *out_src_knee, float *out_dst_knee,
     const float dst_knee_max = PL_MIX(dst_min, dst_max, max_knee);
 
     // Choose source knee based on source scene brightness
-    float src_knee = PL_DEF(src_avg, PL_MIX(src_min, src_max, def_knee));
+    float src_knee = params->input_avg_present || src_avg
+                   ? src_avg : PL_MIX(src_min, src_max, def_knee);
     src_knee = fclampf(src_knee, src_knee_min, src_knee_max);
 
     // Choose target adaptation point based on linearly re-scaling source knee

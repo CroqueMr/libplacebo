@@ -161,6 +161,10 @@ struct pl_tone_map_params {
 
     // --- Deprecated fields
     PL_DEPRECATED_IN(v6.311) float param; // see `constants`
+
+    // ST 2094: distinguishes a measured zero from the legacy unknown value.
+    // Positive input_avg values remain valid without this flag.
+    bool input_avg_present;
 };
 
 #define pl_tone_map_params(...) (&(struct pl_tone_map_params) { __VA_ARGS__ });

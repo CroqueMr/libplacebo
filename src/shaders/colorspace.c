@@ -2399,7 +2399,7 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
     const double low = p->tone.output_min, range = p->tone.output_max - low;
     if (p->shape[0] || p->shape[1] || p->shape[2] || p->mid_bias) {
         const bool scene_contrast = p->cm4.active && p->mid_bias &&
-            (p->cm4.has_scene_avg || p->tone.input_avg > 0);
+            (p->cm4.has_scene_avg || p->tone.input_avg_present || p->tone.input_avg > 0);
         const double strength = scene_contrast ? cm4_contrast_limit(values, p) : 0;
         double pivot = 0;
         if (p->mid_bias && !scene_contrast) {
@@ -2467,6 +2467,7 @@ static struct pl_tone_map_params cb1_display_reference(
     ref.function = &pl_tone_map_st2094_10;
     ref.hdr = (struct pl_hdr_metadata) {0};
     ref.input_avg = ref.input_min = 0;
+    ref.input_avg_present = false;
     ref.input_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, authored->source[authored->count - 1]);
     ref.lut_size = CB1_CURVE_LUT_ENTRIES;
     pl_tone_map_params_infer(&ref);
@@ -3389,6 +3390,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         tone.output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
                                          creative ? hdr_mapping.target_peak : requested_target);
         tone.input_avg = 0;
+        tone.input_avg_present = false;
         tone.hdr = (struct pl_hdr_metadata){0};
         tone.lut_size = CB1_CURVE_LUT_ENTRIES;
     }
@@ -3401,6 +3403,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
             mapping == 1 ? fmaxf(mastering_peak,requested_target) : mastering_peak);
         tone.output_max = pl_hdr_rescale(PL_HDR_NITS,PL_HDR_PQ,requested_target);
         tone.input_avg = 0;
+        tone.input_avg_present = false;
         tone.hdr = (struct pl_hdr_metadata){0};
         tone.lut_size = CB1_CURVE_LUT_ENTRIES;
     }
@@ -3409,6 +3412,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         struct pl_tone_map_params ref = tone;
         ref.hdr = (struct pl_hdr_metadata) {0};
         ref.input_avg = 0;
+        ref.input_avg_present = false;
         // A fixed Expert reference defines the editor knots; L1 and L2 from
         // the current image shape the scene LUT before applying the correction.
         if (explicit_tone)
@@ -3749,7 +3753,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                               obj->tone.cm4.max_pq != lut_params.cm4.max_pq ||
                               memcmp(lut_params.shape, obj->tone.cb1_shape, sizeof(lut_params.shape)) ||
                               obj->tone.shadow_offset != shadow_offset || obj->tone.mid_bias != mid_bias,
-                .dynamic    = authored_lut || tone.input_avg > 0, // editing or dynamic metadata
+                .dynamic    = authored_lut || tone.input_avg_present || tone.input_avg > 0, // editing or dynamic metadata
                 .fill       = fill_tone_lut,
                 .priv       = &lut_params,
             ));
