@@ -600,6 +600,54 @@ static void pl_shader_tests(pl_gpu gpu)
         REQUIRE_FEQ(pq[0][0][2], 0.0f, 1e-6f);
     }
 
+    // A neutral scalar curve still bounds the IPT intensity. Crossing the
+    // display peak by one PQ code must not change bright saturated pixels
+    // abruptly, even when the authored analysis underestimates them.
+    {
+        pl_shader_obj state = NULL;
+        const float peak = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 1000);
+        struct pl_tone_map_params tone = {
+            .constants = {PL_TONE_MAP_CONSTANTS},
+            .input_scaling = PL_HDR_PQ,
+            .output_scaling = PL_HDR_PQ,
+            .output_max = peak,
+            .input_avg = 2081 / 4095.0f,
+            .lut_size = 4096,
+        };
+        struct pl_color_map_args args = {
+            .src = pl_color_space_hdr10,
+            .dst = pl_color_space_hdr10,
+            .state = &state,
+            .cb1_tone_map = &tone,
+            .cb1_cm4 = {.active = true, .has_scene_avg = true},
+        };
+        args.src.hdr.max_luma = 4000;
+        args.dst.hdr.max_luma = 1000;
+        float samples[3][4];
+        for (int step = 0; step < 3; step++) {
+            bool compress = step == 1;
+            tone.function = compress ? &pl_tone_map_st2094_10 : &pl_tone_map_clip;
+            tone.input_max = compress ? 3079 / 4095.0f : peak;
+            args.cb1_cm4.max_pq = compress ? 3079 : 3078;
+            sh = pl_dispatch_begin(dp);
+            REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+                .body = "color = vec4(0.9, 0.9, 0.45, 1.0);",
+                .input = PL_SHADER_SIG_NONE,
+                .output = PL_SHADER_SIG_COLOR,
+            }));
+            pl_shader_color_map_cb1_expert(sh, NULL, &args, NULL, 0);
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+            float pixels[FBO_H][FBO_W][4];
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = pixels)));
+            memcpy(samples[step], pixels[0][0], sizeof(samples[step]));
+        }
+        for (int c = 0; c < 3; c++) {
+            REQUIRE(fabsf(samples[0][c] - samples[1][c]) < 0.002f);
+            REQUIRE_FEQ(samples[0][c], samples[2][c], 1e-6f);
+        }
+        pl_shader_obj_destroy(&state);
+    }
+
     // A one-code step to either scene endpoint must keep the authored Mid trim.
     {
         pl_shader_obj state = NULL;
