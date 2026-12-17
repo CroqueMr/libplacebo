@@ -1,0 +1,31 @@
+name: Render tests
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  opengl:
+    runs-on: ubuntu-24.04
+    env:
+      EGL_PLATFORM: surfaceless
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      GALLIUM_DRIVER: llvmpipe
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Mesa and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build python3-glad libegl1-mesa-dev libgl1-mesa-dri libvulkan-dev
+      - name: Build and exercise the OpenGL shaders
+        run: |
+          meson setup build --buildtype=release --wrap-mode=nofallback \
+            -Dtests=true -Ddemos=false -Dvulkan=disabled -Dopengl=enabled -Dd3d11=disabled \
+            -Dglslang=disabled -Dshaderc=disabled -Dlcms=disabled -Dlibdovi=disabled \
+            -Dunwind=disabled -Dxxhash=disabled -Dc_args='-DCI_ALLOW_SW -DCI_MAXGL -DCI_NO_SHADER_DUMP'
+          meson compile -C build
+          meson test -C build --print-errorlogs
+          grep -Eq "^Skipped: +0 *$" build/meson-logs/testlog.txt

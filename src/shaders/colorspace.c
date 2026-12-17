@@ -1018,6 +1018,11 @@ void pl_shader_linearize(pl_shader sh, const struct pl_color_space *csp)
         GLSL("color.rgb = vec3(52.37/48.0) * pow(color.rgb, vec3(2.6));\n");
         goto scale_out;
     case PL_COLOR_TRC_PQ:
+        if (SH_PARAMS(sh).cb1_stable_pq) {
+            cb1_pq_eotf(sh, "color.rgb");
+            GLSL("color.rgb *= vec3(%f);\n", 10000.0 / PL_COLOR_SDR_WHITE);
+            return;
+        }
         GLSL("color.rgb = pow(min(color.rgb, 1.0), vec3(1.0/%f)); \n"
              "color.rgb = max(color.rgb - vec3(%f), 0.0)        \n"
              "             / (vec3(%f) - vec3(%f) * color.rgb); \n"
