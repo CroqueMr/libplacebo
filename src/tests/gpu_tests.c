@@ -575,6 +575,31 @@ static void pl_shader_tests(pl_gpu gpu)
         TEST_FBO_PATTERN(epsilon, "transfer function: %s", pl_color_transfer_name(trc));
     }
 
+    // CB1 retains headroom during intermediate PQ conversions. Verify
+    // both the opt-in decoder and the default clamp on the same dispatch.
+    for (int stable = 1; stable >= 0; stable--) {
+        pl_dispatch_mark_cb1_stable_pq(dp, stable);
+        sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+            .body = "color = vec4(1.1, 0.5, 0.0, 1.0);",
+            .input = PL_SHADER_SIG_NONE,
+            .output = PL_SHADER_SIG_COLOR,
+        }));
+        pl_shader_linearize(sh, &pl_color_space_hdr10);
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(
+            .shader = &sh,
+            .target = fbo,
+        )));
+        float pq[FBO_H][FBO_W][4];
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = fbo,
+            .ptr = pq,
+        )));
+        REQUIRE_FEQ(pq[0][0][0], (stable ? 26556.26f : 10000.0f) / PL_COLOR_SDR_WHITE, 0.0002f);
+        REQUIRE_FEQ(pq[0][0][1], 92.24571f / PL_COLOR_SDR_WHITE, 0.0001f);
+        REQUIRE_FEQ(pq[0][0][2], 0.0f, 1e-6f);
+    }
+
     // Test scRGB. Mostly to make sure we output correct scale and out-of-gamut values.
     // BT.2020 LINEAR to scRGB with Display P3 display primaries.
     {

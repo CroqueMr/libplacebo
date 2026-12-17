@@ -652,7 +652,7 @@ bool sh_dovi_reference_identity_output(pl_shader sh,
 {
     if(!sh_glsl(sh).subgroup_size || !sh_dovi_reference_identity(data) ||
        !sh_require(sh,PL_SHADER_SIG_NONE,0,0))return false;
-    sh_describe(sh,"Exact identity chroma quad reuse");
+    sh_describe(sh,"Exact identity chroma");
     ident_t raw[3]={0};
     if(!reference_planes(sh,image,data->bl_depth,raw,true))return false;
     int32_t values[4]={data->comp[1].pivots[0],data->comp[2].pivots[0],
@@ -666,7 +666,9 @@ bool sh_dovi_reference_identity_output(pl_shader sh,
     if(!position)return false;
     GLSL("ivec2 p=ivec2("$"),uv=ivec2(0);\n",position);
     /* Both row phases share seven source rows within a fragment quad. */
-    GLSL("vec2 even=vec2(0.0),odd=vec2(0.0);if((p.x&1)==0 && (p.y&1)==0){\n");
+    /* A helper outside the rasterized primitive can be the sole producer
+     * of the taps. Evaluate both phases before selecting the current row. */
+    GLSL("vec2 even=vec2(0.0),odd=vec2(0.0);\n");
     const int weights[2][6]={{2,-12,65,222,-25,4},{4,-25,222,65,-12,2}};
     const int half[8]={22,94,-524,2456,2456,-524,94,22};
     for(int i=0;i<(top_left?8:7);i++){
@@ -682,8 +684,7 @@ bool sh_dovi_reference_identity_output(pl_shader sh,
     if(top_left)GLSL("odd=floor((odd+vec2(%u.0))/%u.0);\n",1u<<(11-widen),1u<<(12-widen));
     else GLSL("even=floor((even+vec2(%u.0))/%u.0);odd=floor((odd+vec2(%u.0))/%u.0);\n",
               1u<<(7-widen),1u<<(8-widen),1u<<(7-widen),1u<<(8-widen));
-    GLSL("}ivec2 vertical=subgroupQuadSwapVertical(ivec2(odd));uv=(p.y&1)==0?ivec2(even):vertical;"
-         "ivec2 adjacent=subgroupQuadSwapHorizontal(uv);if((p.x&1)!=0)uv=adjacent;\n");
+    GLSL("uv=ivec2((p.y&1)==0?even:odd);\n");
     uint32_t y_bounds[2]={data->comp[0].pivots[0],data->comp[0].pivots[data->comp[0].num_pivots-1]};
     ident_t yy=sh_var(sh,(struct pl_shader_var){.var=pl_var_uvec2("ref_identity_luma_bounds"),.data=y_bounds,.dynamic=true});
     GLSL("uint y=clamp(uint("$"(p)),"$".x,"$".y)<<%du;"

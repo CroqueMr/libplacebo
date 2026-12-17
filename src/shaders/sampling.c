@@ -1179,7 +1179,9 @@ bool pl_shader_sample_ortho2(pl_shader sh, const struct pl_sample_src *src,
             vec4 p2 = subgroupQuadSwapVertical(f2);                            \
             vec4 p4 = subgroupQuadSwapVertical(f4);                            \
         @}                                                                     \
-        vec4 last = odd ? textureLod($src_tex, base + pt * float(5), 0.0) : p4; \
+        /* A later carrier swap can consume this tap from a helper lane. */     \
+        vec4 f5 = textureLod($src_tex, base + pt * float(5), 0.0);             \
+        vec4 last = mix(p4, f5, bvec4(odd));                                   \
     @}                                                                         \
     /* Mark the accumulators as `precise` to avoid accumulating the error. */   \
     PRECISE float wsum = 0.0;                                                   \
