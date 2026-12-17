@@ -3548,11 +3548,10 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         can_fast = !creative && !compression && !mapping && !explicit_tone && !correction;
     }
 
-    // Equal declared ranges still require the explicit lower-domain clamp:
-    // pixels below the display-adapted minimum have not been mapped yet.
-    bool need_tone_map = creative || compression || mapping || correction || !pl_tone_map_params_noop(&tone) ||
-                         dt_exposure != 1.0f ||
-                         (explicit_tone && (tone.input_min > 0 || shaped));
+    // An explicit player-led curve also bounds pixels outside the declared
+    // scene range, even when its scalar mapping is otherwise an identity.
+    bool need_tone_map = creative || compression || mapping || correction || explicit_tone ||
+                         !pl_tone_map_params_noop(&tone) || dt_exposure != 1.0f;
     // IPT intensity compression can leave saturated highlights outside the SDR
     // target volume even when the source and destination primaries match.
     const bool fixed_sdr = src.transfer == PL_COLOR_TRC_PQ &&
