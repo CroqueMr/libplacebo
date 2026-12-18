@@ -663,6 +663,39 @@ static void reference_half_chroma(pl_shader sh, ident_t fetch, const char *pos, 
          "odd=clamp(odd,min(tap3,tap4)-below,max(tap3,tap4)+above);\n");
 }
 
+// LEFT uses mirrored quarter phases. Only the six inner rows contribute
+// to the result. Inspect one more row at either end to distinguish a
+// monotone edge from the trough of a composite signal.
+static void reference_quarter_chroma(pl_shader sh, ident_t fetch, const char *pos,
+                                     int widen, bool both)
+{
+    // Half the excess variation measures the smaller of the total rise and
+    // fall. Bound it by detail present on both sides so a one-code change
+    // in the context cannot switch a full ringing lobe on or off.
+    ident_t filter = sh_fresh(sh, "ref_quarter");
+    GLSLH("ivec2 "$"(ivec2 l, ivec2 a, ivec2 b, ivec2 c, ivec2 d, ivec2 e, ivec2 f, ivec2 r) {\n"
+          "    ivec2 v = (2*a - 12*b + 65*c + 222*d - 25*e + 4*f + ivec2(128)) >> 8;\n"
+          "    ivec2 outer = abs(l-a) + abs(a-b) + abs(e-f) + abs(f-r);\n"
+          "    ivec2 variation = outer + abs(b-c) + abs(c-d) + abs(d-e);\n"
+          "    ivec2 reversal = (variation - abs(r-l)) >> 1;\n"
+          "    ivec2 detail = max(abs(c-d), max(min(abs(a-b), abs(e-f)), min(abs(l-a), abs(f-r))));\n"
+          "    ivec2 margin = min(reversal, detail);\n"
+          "    return clamp(v, min(c,d) - margin, max(c,d) + margin);\n"
+          "}\n", filter);
+
+    if (both) {
+        for (int i = 0; i < 9; i++)
+            GLSL("ivec2 tap%d = "$"(%s + ivec2(0,%d)) * %u;\n", i, fetch, pos, i-4, 1u << widen);
+        GLSL("ivec2 even = "$"(tap0,tap1,tap2,tap3,tap4,tap5,tap6,tap7);\n"
+             "ivec2 odd  = "$"(tap8,tap7,tap6,tap5,tap4,tap3,tap2,tap1);\n", filter, filter);
+    } else {
+        GLSL("int dir = (p.y & 1) == 0 ? 1 : -1;\n");
+        for (int i = 0; i < 8; i++)
+            GLSL("ivec2 tap%d = "$"(%s + ivec2(0,dir * %d));\n", i, fetch, pos, i-4);
+        GLSL("uv = "$"(tap0,tap1,tap2,tap3,tap4,tap5,tap6,tap7);\n", filter);
+    }
+}
+
 bool sh_dovi_reference_identity_output(pl_shader sh,
     const struct pl_cb1_dovi_reference *data, const struct pl_frame *image, bool top_left)
 {
@@ -683,22 +716,14 @@ bool sh_dovi_reference_identity_output(pl_shader sh,
     GLSL("ivec2 p=ivec2("$"),uv=ivec2(0);\n",position);
     if (top_left) {
         reference_half_chroma(sh, fetch, "p/2", widen);
-        GLSL("uv=(p.y&1)==0?even:odd;\n");
     } else {
         /* Both row phases share seven source rows within a fragment quad. */
+        /* Two additional guard rows classify edges without changing the weights. */
         /* A helper outside the rasterized primitive can be the sole producer
          * of the taps. Evaluate both phases before selecting the current row. */
-        GLSL("vec2 even=vec2(0.0),odd=vec2(0.0);\n");
-        const int weights[2][6]={{2,-12,65,222,-25,4},{4,-25,222,65,-12,2}};
-        for(int i=0;i<7;i++){
-            GLSL("vec2 tap%d=vec2("$"(ivec2(p.x/2,p.y/2+%d)));\n",i,fetch,i-3);
-            if(i<6)GLSL("even+=%d.0*tap%d;\n",weights[0][i],i);
-            if(i>0)GLSL("odd+=%d.0*tap%d;\n",weights[1][i-1],i);
-        }
-        GLSL("even=floor((even+vec2(%u.0))/%u.0);odd=floor((odd+vec2(%u.0))/%u.0);\n",
-             1u<<(7-widen),1u<<(8-widen),1u<<(7-widen),1u<<(8-widen));
-        GLSL("uv=ivec2((p.y&1)==0?even:odd);\n");
+        reference_quarter_chroma(sh, fetch, "p/2", widen, true);
     }
+    GLSL("uv=(p.y&1)==0?even:odd;\n");
     uint32_t y_bounds[2]={data->comp[0].pivots[0],data->comp[0].pivots[data->comp[0].num_pivots-1]};
     ident_t yy=sh_var(sh,(struct pl_shader_var){.var=pl_var_uvec2("ref_identity_luma_bounds"),.data=y_bounds,.dynamic=true});
     GLSL("uint y=clamp(uint("$"(p)),"$".x,"$".y)<<%du;"
@@ -719,26 +744,13 @@ bool sh_dovi_reference_chroma(pl_shader sh, pl_tex chroma, unsigned depth, bool 
     else GLSLH("ivec2 "$"(ivec2 p){p=clamp(p,ivec2(0),ivec2(%d,%d));return ivec2(round(texelFetch("$",p,0).rg));}\n",
           fetch,chroma->params.w-1,chroma->params.h-1,c);
     GLSL("ivec2 p=ivec2(gl_FragCoord.xy);ivec2 uv=ivec2(0);\n");
-    const int weights[2][6]={{2,-12,65,222,-25,4},{4,-25,222,65,-12,2}};
+    const char *pos = paired ? "p" : "ivec2(p.x,p.y/2)";
     if (top_left) {
-        reference_half_chroma(sh, fetch, paired ? "p" : "ivec2(p.x,p.y/2)", 0);
+        reference_half_chroma(sh, fetch, pos, 0);
         if (!paired)
             GLSL("uv=(p.y&1)==0?even:odd;\n");
-    } else if (paired) {
-        GLSL("ivec2 even=ivec2(0),odd=ivec2(0);\n");
-        for(int i=0;i<7;i++) {
-            GLSL("ivec2 tap%d="$"(ivec2(p.x,p.y+%d));\n",i,fetch,i-3);
-            if(i<6)GLSL("even+=%d*tap%d;\n",weights[0][i],i);
-            if(i>0)GLSL("odd+=%d*tap%d;\n",weights[1][i-1],i);
-        }
-        GLSL("even=(even+ivec2(128))>>8;odd=(odd+ivec2(128))>>8;\n");
     } else {
-        for (int phase=0;phase<2;phase++) {
-            GLSL("%s((p.y&1)==%d){\n",phase?"else if":"if",phase);
-            for (int i=0;i<6;i++)
-                GLSL("uv+=%d*"$"(ivec2(p.x,p.y/2+%d));\n",weights[phase][i],fetch,i-3+phase);
-            GLSL("uv=(uv+ivec2(128))>>8;}\n");
-        }
+        reference_quarter_chroma(sh, fetch, pos, 0, paired);
     }
     if (paired) {
         GLSL("even=clamp(even,ivec2(0),ivec2(%u));odd=clamp(odd,ivec2(0),ivec2(%u));"
