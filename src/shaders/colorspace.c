@@ -3010,7 +3010,12 @@ void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
     const pl_matrix3x3 xyz = pl_get_rgb2xyz_matrix(pl_raw_primaries_get(source->primaries));
     ident_t weights = sh_var(sh,(struct pl_shader_var){
         .var=pl_var_vec3("dynamic_peak_weights"),.data=xyz.m[1],.dynamic=true});
-    GLSL("{vec2 pos=gl_FragCoord.xy; uvec2 p=uvec2(pos); if((p.x&15u)==8u && (p.y&15u)==8u");
+    // One deterministic sample per 16x16 tile. Cycle both phases across
+    // adjacent tiles so a thin horizontal or vertical highlight cannot alias
+    // into (or out of) every sample merely by moving a pixel.
+    GLSL("{vec2 pos=gl_FragCoord.xy; uvec2 p=uvec2(pos); uvec2 tile=p>>4u;"
+         "uvec2 phase=uvec2(5u*tile.y+3u*tile.x+8u,7u*tile.x+11u*tile.y+8u)&15u;"
+         "if(all(equal(p&15u,phase))");
     if (rect) {
         ident_t area=sh_var(sh,(struct pl_shader_var){
             .var=pl_var_vec4("dynamic_peak_area"),.data=rect,.dynamic=true});
