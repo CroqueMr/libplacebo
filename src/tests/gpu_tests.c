@@ -350,11 +350,13 @@ static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
     const struct pl_color_space color = {
         .primaries=PL_COLOR_PRIM_BT_2020, .transfer=PL_COLOR_TRC_LINEAR};
     uint32_t reference[PL_CB1_DYNAMIC_BINS] = {0};
-    for (int axis = 0; axis < 2; axis++) {
+    for (int axis = 0; axis < 4; axis++) {
         for (int phase = 0; phase < 16; phase++) {
             for (int y = 0; y < H; y++) {
                 for (int x = 0; x < W; x++) {
-                    float v = ((axis ? y : x) == phase) ? 20.0f : 0.5f;
+                    const int position = axis == 0 ? x : axis == 1 ? y :
+                        axis == 2 ? (x+y)&15 : (x-y)&15;
+                    float v = position == phase ? 20.0f : 0.5f;
                     for (int ch = 0; ch < 3; ch++)
                         pixels[4 * (y * W + x) + ch] = v;
                     pixels[4 * (y * W + x) + 3] = 1.0f;
@@ -377,8 +379,8 @@ static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
                 count += bins[i];
                 if (i > 160) bright += bins[i];
             }
-            REQUIRE(count == W * H / 256 && bright == 1);
-            if (!axis && !phase)
+            REQUIRE(count == W * H / 256 && bright == (axis < 2 ? 1 : 16));
+            if (!phase)
                 memcpy(reference, bins, sizeof(bins));
             else
                 REQUIRE_MEMEQ(bins, reference, sizeof(bins));
