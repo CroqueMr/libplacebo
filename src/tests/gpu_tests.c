@@ -327,6 +327,70 @@ static void pl_planar_tests(pl_gpu gpu)
     pl_tex_destroy(gpu, &tex);
 }
 
+// A one-pixel highlight must not be visible to the detector only at a
+// particular phase of the sampling grid.
+static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
+{
+    if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430) ||
+        gpu->limits.max_ssbo_size < PL_CB1_DYNAMIC_BINS * sizeof(uint32_t))
+        return;
+
+    enum { W = 256, H = 256 };
+    const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+        PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE);
+    if (!fmt)
+        return;
+
+    float *pixels = calloc(W * H * 4, sizeof(float));
+    REQUIRE(pixels);
+    pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
+    pl_tex out = pl_tex_create(gpu, pl_tex_params(.w=W, .h=H,
+        .format=fmt, .renderable=true));
+    REQUIRE(dp && out);
+    const struct pl_color_space color = {
+        .primaries=PL_COLOR_PRIM_BT_2020, .transfer=PL_COLOR_TRC_LINEAR};
+    uint32_t reference[PL_CB1_DYNAMIC_BINS] = {0};
+    for (int axis = 0; axis < 2; axis++) {
+        for (int phase = 0; phase < 16; phase++) {
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    float v = ((axis ? y : x) == phase) ? 20.0f : 0.5f;
+                    for (int ch = 0; ch < 3; ch++)
+                        pixels[4 * (y * W + x) + ch] = v;
+                    pixels[4 * (y * W + x) + 3] = 1.0f;
+                }
+            }
+            pl_tex src = pl_tex_create(gpu, pl_tex_params(.w=W, .h=H,
+                .format=fmt, .sampleable=true, .initial_data=pixels));
+            const uint32_t zero[PL_CB1_DYNAMIC_BINS] = {0};
+            pl_buf buf = pl_buf_create(gpu, pl_buf_params(.size=sizeof(zero),
+                .storable=true, .host_readable=true, .initial_data=zero));
+            REQUIRE(src && buf);
+            pl_shader sh = pl_dispatch_begin(dp);
+            REQUIRE(pl_shader_sample_direct(sh, pl_sample_src(.tex=src)));
+            pl_shader_cb1_sample_dynamic_peak(sh, buf, &color, true, NULL);
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader=&sh, .target=out)));
+            uint32_t bins[PL_CB1_DYNAMIC_BINS];
+            REQUIRE(pl_buf_read(gpu, buf, 0, bins, sizeof(bins)));
+            unsigned count = 0, bright = 0;
+            for (int i = 0; i < PL_CB1_DYNAMIC_BINS; i++) {
+                count += bins[i];
+                if (i > 160) bright += bins[i];
+            }
+            REQUIRE(count == W * H / 256 && bright == 1);
+            if (!axis && !phase)
+                memcpy(reference, bins, sizeof(bins));
+            else
+                REQUIRE_MEMEQ(bins, reference, sizeof(bins));
+            pl_buf_destroy(gpu, &buf);
+            pl_tex_destroy(gpu, &src);
+        }
+    }
+    pl_tex_destroy(gpu, &out);
+    pl_dispatch_destroy(&dp);
+    free(pixels);
+}
+
 static void pl_shader_tests(pl_gpu gpu)
 {
     if (gpu->glsl.version < 410)
@@ -3129,6 +3193,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_texture_tests(gpu);
     pl_planar_tests(gpu);
     pl_shader_tests(gpu);
+    pl_cb1_dynamic_sampling_tests(gpu);
 #ifdef PL_HAVE_DOVI
     pl_dovi_tests(gpu);
 #endif
