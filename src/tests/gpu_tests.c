@@ -329,7 +329,7 @@ static void pl_planar_tests(pl_gpu gpu)
 
 // A one-pixel highlight must not be visible to the detector only at a
 // particular phase of the sampling grid.
-static void pl_cb1_chroma_tests(pl_gpu gpu)
+static void pl_cb1_chroma_tests(pl_gpu gpu, bool top_left)
 {
     if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430))
         return;
@@ -345,6 +345,20 @@ static void pl_cb1_chroma_tests(pl_gpu gpu)
     static const int input[] = {256,256,256,256,256,768,768,768,768,768,512,725,782,688,406,262};
     static const int half12[] = {1024,1024,1024,1024,2048,3072,3072,3072,3072,2471,2325,3148,3056,2205,1220,1048};
     static const int half10[] = {256,256,256,256,512,768,768,768,768,618,581,787,764,551,305,262};
+    // Frozen quarter-phase results for LEFT. The two 12-bit channels
+    // both round up on the half-code tie at row 19.
+    static const int left10[H] = {
+        256,256,256,256,256,256,256,256,256,366,658,768,768,768,768,766,
+        764,768,768,705,550,534,663,760,783,773,730,624,474,353,283,262,
+    };
+    static const int left12[H][2] = {
+        {1024,3072},{1024,3072},{1024,3072},{1024,3072},{1024,3072},{1024,3072},
+        {1024,3072},{1024,3072},{1024,3072},{1464,2632},{2632,1464},{3072,1024},
+        {3072,1024},{3072,1024},{3072,1024},{3064,1032},{3056,1040},{3072,1024},
+        {3072,1024},{2821,1276},{2202,1894},{2135,1961},{2652,1444},{3041,1055},
+        {3134,962},{3092,1004},{2919,1177},{2498,1598},{1897,2199},{1414,2682},
+        {1131,2965},{1048,3048},
+    };
     uint16_t y[W * H], uv[W * H / 2];
     for (int i = 0; i < W * H; i++)
         y[i] = 512 << 6;
@@ -361,7 +375,8 @@ static void pl_cb1_chroma_tests(pl_gpu gpu)
         .planes = {
             {.components = 1, .texture = pl_tex_create(gpu, pl_tex_params(
                 .w = W, .h = H, .format = yfmt, .sampleable = true, .initial_data = y))},
-            {.components = 2, .component_mapping = {1, 2}, .shift_x = -0.5f, .shift_y = -0.5f,
+            {.components = 2, .component_mapping = {1, 2}, .shift_x = -0.5f,
+             .shift_y = top_left ? -0.5f : 0.0f,
              .texture = pl_tex_create(gpu, pl_tex_params(.w = W/2, .h = H/2,
                 .format = uvfmt, .sampleable = true, .initial_data = uv))},
         },
@@ -398,13 +413,16 @@ static void pl_cb1_chroma_tests(pl_gpu gpu)
                 int cb = (row & 1) ? (bits == 12 ? half12 : half10)[row/2]
                                    : input[row/2] << (bits - 10);
                 const int scale = 1 << bits;
+                if (!top_left)
+                    cb = bits == 12 ? left12[row][0] : left10[row];
+                int cr = (!top_left && bits == 12) ? left12[row][1] : scale - cb;
                 for (int x = 0; x < W; x++) {
                     REQUIRE(lroundf(pixels[row][x][0] * (scale-1)) == scale/2);
                     if (lroundf(pixels[row][x][1] * (scale-1)) != cb)
                         fprintf(stderr, "%d-bit contract %d row %d expected %d got %.3f\n",
                                 bits, contract, row, cb, pixels[row][x][1] * (scale-1));
                     REQUIRE(lroundf(pixels[row][x][1] * (scale-1)) == cb);
-                    REQUIRE(lroundf(pixels[row][x][2] * (scale-1)) == scale-cb);
+                    REQUIRE(lroundf(pixels[row][x][2] * (scale-1)) == cr);
                 }
             }
         }
@@ -3281,7 +3299,8 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_texture_tests(gpu);
     pl_planar_tests(gpu);
     pl_shader_tests(gpu);
-    pl_cb1_chroma_tests(gpu);
+    pl_cb1_chroma_tests(gpu, true);
+    pl_cb1_chroma_tests(gpu, false);
     pl_cb1_dynamic_sampling_tests(gpu);
 #ifdef PL_HAVE_DOVI
     pl_dovi_tests(gpu);
