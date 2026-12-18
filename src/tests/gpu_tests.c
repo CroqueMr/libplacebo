@@ -329,6 +329,92 @@ static void pl_planar_tests(pl_gpu gpu)
 
 // A one-pixel highlight must not be visible to the detector only at a
 // particular phase of the sampling grid.
+static void pl_cb1_chroma_tests(pl_gpu gpu)
+{
+    if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430))
+        return;
+
+    pl_fmt yfmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+    pl_fmt uvfmt = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+    pl_fmt rgba = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_RENDERABLE);
+    if (!yfmt || !uvfmt || !rgba)
+        return;
+
+    // Opposite edges on Cb and Cr, followed by a rounded peak and a clamped border.
+    enum { W = 8, H = 32 };
+    static const int input[] = {256,256,256,256,256,768,768,768,768,768,512,725,782,688,406,262};
+    static const int half12[] = {1024,1024,1024,1024,2048,3072,3072,3072,3072,2471,2325,3148,3056,2205,1220,1048};
+    static const int half10[] = {256,256,256,256,512,768,768,768,768,618,581,787,764,551,305,262};
+    uint16_t y[W * H], uv[W * H / 2];
+    for (int i = 0; i < W * H; i++)
+        y[i] = 512 << 6;
+    for (int i = 0; i < W * H / 2; i += 2) {
+        uv[i] = input[i / W] << 6;
+        uv[i + 1] = (1024 - input[i / W]) << 6;
+    }
+
+    struct pl_frame src = {
+        .num_planes = 2, .crop = {0, 0, W, H},
+        .repr = {.sys = PL_COLOR_SYSTEM_BT_2020_NC, .levels = PL_COLOR_LEVELS_LIMITED,
+                 .bits = {.sample_depth = 16, .color_depth = 10, .bit_shift = 6}},
+        .color = pl_color_space_hdr10,
+        .planes = {
+            {.components = 1, .texture = pl_tex_create(gpu, pl_tex_params(
+                .w = W, .h = H, .format = yfmt, .sampleable = true, .initial_data = y))},
+            {.components = 2, .component_mapping = {1, 2}, .shift_x = -0.5f, .shift_y = -0.5f,
+             .texture = pl_tex_create(gpu, pl_tex_params(.w = W/2, .h = H/2,
+                .format = uvfmt, .sampleable = true, .initial_data = uv))},
+        },
+    };
+    struct pl_frame dst = {
+        .num_planes = 1, .crop = {0, 0, W, H},
+        .repr = pl_color_repr_rgb, .color = src.color,
+        .planes = {{.components = 4, .component_mapping = {0, 1, 2, 3},
+            .texture = pl_tex_create(gpu, pl_tex_params(.w = W, .h = H,
+                .format = rgba, .renderable = true, .host_readable = true))}},
+    };
+    pl_renderer rr = pl_renderer_create(gpu->log, gpu);
+    REQUIRE(rr && src.planes[0].texture && src.planes[1].texture && dst.planes[0].texture);
+    struct pl_cb1_dovi_reference data = {.bl_depth = 10, .denom = 23};
+    for (int i = 0; i < 3; i++) {
+        data.comp[i].num_pivots = 2;
+        data.comp[i].pivots[1] = 1023;
+        data.comp[i].order[0] = 1;
+        data.comp[i].poly[0][1] = 1 << 23;
+    }
+    const struct pl_render_params params = {
+        .cb1_dovi_reference = &data, .cb1_dovi_transport = true,
+        .disable_linear_scaling = true, .min_fbo_precision = 32,
+    };
+    for (int bits = 10; bits <= 12; bits += 2) {
+        data.output_depth = bits;
+        for (int contract = 1; contract <= 2; contract++) {
+            data.contract = contract;
+            float pixels[H][W][4];
+            REQUIRE(pl_render_image(rr, &src, &dst, &params));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+                .tex = dst.planes[0].texture, .ptr = pixels)));
+            for (int row = 0; row < H; row++) {
+                int cb = (row & 1) ? (bits == 12 ? half12 : half10)[row/2]
+                                   : input[row/2] << (bits - 10);
+                const int scale = 1 << bits;
+                for (int x = 0; x < W; x++) {
+                    REQUIRE(lroundf(pixels[row][x][0] * (scale-1)) == scale/2);
+                    if (lroundf(pixels[row][x][1] * (scale-1)) != cb)
+                        fprintf(stderr, "%d-bit contract %d row %d expected %d got %.3f\n",
+                                bits, contract, row, cb, pixels[row][x][1] * (scale-1));
+                    REQUIRE(lroundf(pixels[row][x][1] * (scale-1)) == cb);
+                    REQUIRE(lroundf(pixels[row][x][2] * (scale-1)) == scale-cb);
+                }
+            }
+        }
+    }
+    pl_renderer_destroy(&rr);
+    pl_tex_destroy(gpu, &src.planes[0].texture);
+    pl_tex_destroy(gpu, &src.planes[1].texture);
+    pl_tex_destroy(gpu, &dst.planes[0].texture);
+}
+
 static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
 {
     if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430) ||
@@ -3195,6 +3281,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_texture_tests(gpu);
     pl_planar_tests(gpu);
     pl_shader_tests(gpu);
+    pl_cb1_chroma_tests(gpu);
     pl_cb1_dynamic_sampling_tests(gpu);
 #ifdef PL_HAVE_DOVI
     pl_dovi_tests(gpu);

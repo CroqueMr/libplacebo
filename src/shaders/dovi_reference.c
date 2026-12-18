@@ -647,6 +647,22 @@ bool sh_dovi_reference_identity(const struct pl_cb1_dovi_reference *data)
     return true;
 }
 
+// TOP_LEFT has one real row and one half-phase row. Use normalized
+// Lanczos-3 at 1/2 in output codes, with a single rounding step. Allow
+// excursions only where both neighbouring slopes and local detail support
+// an extremum. This keeps plateaus flat independently in Cb and Cr.
+static void reference_half_chroma(pl_shader sh, ident_t fetch, const char *pos, int widen)
+{
+    for (int i = 1; i <= 6; i++)
+        GLSL("ivec2 tap%d="$"(%s+ivec2(0,%d))*%u;\n", i, fetch, pos, i-3, 1u << widen);
+    GLSL("ivec2 even=tap3;"
+         "ivec2 odd=max(ivec2(0),9*(tap1+tap6)-50*(tap2+tap5)+225*(tap3+tap4)+ivec2(184))/368;"
+         "ivec2 detail=max(abs(tap1-tap2),max(abs(tap3-tap4),abs(tap5-tap6)));"
+         "ivec2 above=clamp(min(tap3-tap2,tap4-tap5),ivec2(0),detail);"
+         "ivec2 below=clamp(min(tap2-tap3,tap5-tap4),ivec2(0),detail);"
+         "odd=clamp(odd,min(tap3,tap4)-below,max(tap3,tap4)+above);\n");
+}
+
 bool sh_dovi_reference_identity_output(pl_shader sh,
     const struct pl_cb1_dovi_reference *data, const struct pl_frame *image, bool top_left)
 {
@@ -665,26 +681,24 @@ bool sh_dovi_reference_identity_output(pl_shader sh,
     ident_t position=sh_attr_vec2(sh,"ref_identity_position",&(pl_rect2df){0,0,image->crop.x1,image->crop.y1});
     if(!position)return false;
     GLSL("ivec2 p=ivec2("$"),uv=ivec2(0);\n",position);
-    /* Both row phases share seven source rows within a fragment quad. */
-    /* A helper outside the rasterized primitive can be the sole producer
-     * of the taps. Evaluate both phases before selecting the current row. */
-    GLSL("vec2 even=vec2(0.0),odd=vec2(0.0);\n");
-    const int weights[2][6]={{2,-12,65,222,-25,4},{4,-25,222,65,-12,2}};
-    const int half[8]={22,94,-524,2456,2456,-524,94,22};
-    for(int i=0;i<(top_left?8:7);i++){
-        GLSL("vec2 tap%d=vec2("$"(ivec2(p.x/2,p.y/2+%d)));\n",i,fetch,i-3);
-        if(top_left){
-            if(i==3)GLSL("even=tap%d*%u.0;\n",i,1u<<widen);
-            GLSL("odd+=%d.0*tap%d;\n",half[i],i);
-        }else{
+    if (top_left) {
+        reference_half_chroma(sh, fetch, "p/2", widen);
+        GLSL("uv=(p.y&1)==0?even:odd;\n");
+    } else {
+        /* Both row phases share seven source rows within a fragment quad. */
+        /* A helper outside the rasterized primitive can be the sole producer
+         * of the taps. Evaluate both phases before selecting the current row. */
+        GLSL("vec2 even=vec2(0.0),odd=vec2(0.0);\n");
+        const int weights[2][6]={{2,-12,65,222,-25,4},{4,-25,222,65,-12,2}};
+        for(int i=0;i<7;i++){
+            GLSL("vec2 tap%d=vec2("$"(ivec2(p.x/2,p.y/2+%d)));\n",i,fetch,i-3);
             if(i<6)GLSL("even+=%d.0*tap%d;\n",weights[0][i],i);
             if(i>0)GLSL("odd+=%d.0*tap%d;\n",weights[1][i-1],i);
         }
+        GLSL("even=floor((even+vec2(%u.0))/%u.0);odd=floor((odd+vec2(%u.0))/%u.0);\n",
+             1u<<(7-widen),1u<<(8-widen),1u<<(7-widen),1u<<(8-widen));
+        GLSL("uv=ivec2((p.y&1)==0?even:odd);\n");
     }
-    if(top_left)GLSL("odd=floor((odd+vec2(%u.0))/%u.0);\n",1u<<(11-widen),1u<<(12-widen));
-    else GLSL("even=floor((even+vec2(%u.0))/%u.0);odd=floor((odd+vec2(%u.0))/%u.0);\n",
-              1u<<(7-widen),1u<<(8-widen),1u<<(7-widen),1u<<(8-widen));
-    GLSL("uv=ivec2((p.y&1)==0?even:odd);\n");
     uint32_t y_bounds[2]={data->comp[0].pivots[0],data->comp[0].pivots[data->comp[0].num_pivots-1]};
     ident_t yy=sh_var(sh,(struct pl_shader_var){.var=pl_var_uvec2("ref_identity_luma_bounds"),.data=y_bounds,.dynamic=true});
     GLSL("uint y=clamp(uint("$"(p)),"$".x,"$".y)<<%du;"
@@ -706,35 +720,30 @@ bool sh_dovi_reference_chroma(pl_shader sh, pl_tex chroma, unsigned depth, bool 
           fetch,chroma->params.w-1,chroma->params.h-1,c);
     GLSL("ivec2 p=ivec2(gl_FragCoord.xy);ivec2 uv=ivec2(0);\n");
     const int weights[2][6]={{2,-12,65,222,-25,4},{4,-25,222,65,-12,2}};
-    const int half[8]={22,94,-524,2456,2456,-524,94,22};
-    if(paired) {
+    if (top_left) {
+        reference_half_chroma(sh, fetch, paired ? "p" : "ivec2(p.x,p.y/2)", 0);
+        if (!paired)
+            GLSL("uv=(p.y&1)==0?even:odd;\n");
+    } else if (paired) {
         GLSL("ivec2 even=ivec2(0),odd=ivec2(0);\n");
-        for(int i=0;i<(top_left?8:7);i++) {
+        for(int i=0;i<7;i++) {
             GLSL("ivec2 tap%d="$"(ivec2(p.x,p.y+%d));\n",i,fetch,i-3);
-            if(top_left) {
-                if(i==3)GLSL("even=tap%d;\n",i);
-            } else {
-                if(i<6)GLSL("even+=%d*tap%d;\n",weights[0][i],i);
-                if(i>0)GLSL("odd+=%d*tap%d;\n",weights[1][i-1],i);
-            }
+            if(i<6)GLSL("even+=%d*tap%d;\n",weights[0][i],i);
+            if(i>0)GLSL("odd+=%d*tap%d;\n",weights[1][i-1],i);
         }
-        if(top_left)GLSL("odd=22*(tap0+tap7)+94*(tap1+tap6)-524*(tap2+tap5)+2456*(tap3+tap4);"
-                         "odd=(odd+ivec2(2048))>>12;\n");
-        else GLSL("even=(even+ivec2(128))>>8;odd=(odd+ivec2(128))>>8;\n");
+        GLSL("even=(even+ivec2(128))>>8;odd=(odd+ivec2(128))>>8;\n");
+    } else {
+        for (int phase=0;phase<2;phase++) {
+            GLSL("%s((p.y&1)==%d){\n",phase?"else if":"if",phase);
+            for (int i=0;i<6;i++)
+                GLSL("uv+=%d*"$"(ivec2(p.x,p.y/2+%d));\n",weights[phase][i],fetch,i-3+phase);
+            GLSL("uv=(uv+ivec2(128))>>8;}\n");
+        }
+    }
+    if (paired) {
         GLSL("even=clamp(even,ivec2(0),ivec2(%u));odd=clamp(odd,ivec2(0),ivec2(%u));"
              "vec4 color=vec4(float(uint(even.x)|(uint(even.y)<<12u)),float(uint(odd.x)|(uint(odd.y)<<12u)),0.0,1.0);\n",(1u<<depth)-1,(1u<<depth)-1);
         return true;
-    }
-    for (int phase=0;phase<2;phase++) {
-        GLSL("%s((p.y&1)==%d){\n",phase?"else if":"if",phase);
-        int count=top_left?(phase?8:1):6;
-        for (int i=0;i<count;i++)
-            GLSL("uv+=%d*"$"(ivec2(p.x,p.y/2+%d));\n",
-                 top_left?(phase?half[i]:1):weights[phase][i],fetch,
-                 top_left?(phase?i-3:0):i-3+phase);
-        int bits=top_left?(phase?12:0):8;
-        if(bits)GLSL("uv=(uv+ivec2(%d))>>%d;\n",1<<(bits-1),bits);
-        GLSL("}\n");
     }
     GLSL("vec4 color=vec4(vec2(clamp(uv,ivec2(0),ivec2(%u))),0.0,1.0);\n",(1u<<depth)-1);
     return true;
