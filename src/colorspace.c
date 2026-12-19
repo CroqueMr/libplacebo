@@ -1818,6 +1818,13 @@ pl_transform3x3 pl_color_repr_decode(struct pl_color_repr *repr,
 pl_transform3x3 pl_color_repr_decode_ex(struct pl_color_repr *repr,
                                         const struct pl_color_repr_decode_params *dparams)
 {
+    return pl_color_repr_decode_origin(repr, dparams, NULL);
+}
+
+pl_transform3x3 pl_color_repr_decode_origin(struct pl_color_repr *repr,
+                                           const struct pl_color_repr_decode_params *dparams,
+                                           float origin[3])
+{
     static const struct pl_color_repr_decode_params dparams_def = {0};
     dparams = PL_DEF(dparams, &dparams_def);
     const struct pl_color_adjustment *params =
@@ -1996,7 +2003,12 @@ pl_transform3x3 pl_color_repr_decode_ex(struct pl_color_repr *repr,
 
     // Finally, multiply in the scaling factor required to get the color up to
     // the correct representation.
-    pl_matrix3x3_scale(&out.mat, pl_color_repr_normalize(repr));
+    const float norm = pl_color_repr_normalize(repr);
+    pl_matrix3x3_scale(&out.mat, norm);
+    if (origin) {
+        for (int i = 0; i < 3; i++)
+            origin[i] = black[i] / norm;
+    }
 
     // Update the metadata to reflect the change.
     repr->sys    = PL_COLOR_SYSTEM_RGB;

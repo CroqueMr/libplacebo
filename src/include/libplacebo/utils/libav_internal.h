@@ -970,6 +970,7 @@ static inline void map_dovi_metadata(struct pl_dovi_metadata *out,
     color = av_dovi_get_color(data);
     out->cb1_native_bounds = false;
     out->cb1_normalized = cb1_normalized;
+    out->cb1_canonical_rgb = false;
 
     for (int i = 0; i < 3; i++)
         out->nonlinear_offset[i] = av_q2d(color->ycc_to_rgb_offset[i]);
