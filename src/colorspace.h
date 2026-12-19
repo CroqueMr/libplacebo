@@ -19,6 +19,11 @@
 
 #include <libplacebo/colorspace.h>
 
+// Optionally return the black and neutral codes in input texture units.
+pl_transform3x3 pl_color_repr_decode_origin(struct pl_color_repr *repr,
+                                           const struct pl_color_repr_decode_params *dparams,
+                                           float origin[3]);
+
 extern const struct pl_gamut_map_function pl_cb1_gamut_map_perceptual;
 
 // PL_COLOR_HDR_BLACK is used as a sentinel for "infinite contrast", because a

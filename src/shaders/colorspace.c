@@ -613,10 +613,11 @@ void pl_shader_decode_color_ex(pl_shader sh,
         pl_shader_dovi_reconstruct_ex(sh, repr, args->enhancement_layer, args->cb1_processing);
 
     enum pl_color_system orig_sys = repr->sys;
-    pl_transform3x3 tr = pl_color_repr_decode_ex(repr, pl_color_repr_decode_params(
+    float code_origin[3];
+    pl_transform3x3 tr = pl_color_repr_decode_origin(repr, pl_color_repr_decode_params(
         .adjustment = params,
         .primaries  = args->primaries,
-    ));
+    ), code_origin);
 
     if (memcmp(&tr, &pl_transform3x3_identity, sizeof(tr))) {
         ident_t cmat = sh_var(sh, (struct pl_shader_var) {
@@ -624,12 +625,26 @@ void pl_shader_decode_color_ex(pl_shader sh,
             .data = PL_TRANSPOSE_3X3(tr.mat.m),
         });
 
-        ident_t cmat_c = sh_var(sh, (struct pl_shader_var) {
-            .var  = pl_var_vec3("cmat_c"),
-            .data = tr.c,
-        });
+#ifdef PL_HAVE_DOVI
+        // Subtract the code origins before multiplication. Folding them into
+        // a per-row offset loses the common grey axis by cancellation.
+        if (orig_sys == PL_COLOR_SYSTEM_DOLBYVISION && repr->dovi->cb1_canonical_rgb &&
+            (!params || !memcmp(params, &pl_color_adjustment_neutral, sizeof(*params)))) {
+            ident_t origin = sh_var(sh, (struct pl_shader_var) {
+                .var = pl_var_vec3("dovi_origin"),
+                .data = code_origin,
+            });
+            GLSL("color.rgb = "$" * (color.rgb - "$"); \n", cmat, origin);
+        } else
+#endif
+        {
+            ident_t cmat_c = sh_var(sh, (struct pl_shader_var) {
+                .var  = pl_var_vec3("cmat_c"),
+                .data = tr.c,
+            });
 
-        GLSL("color.rgb = "$" * color.rgb + "$"; \n", cmat, cmat_c);
+            GLSL("color.rgb = "$" * color.rgb + "$"; \n", cmat, cmat_c);
+        }
     }
 
     switch (orig_sys) {
@@ -723,7 +738,12 @@ void pl_shader_decode_color_ex(pl_shader sh,
             { 0.01736321, -0.04725154,  1.03004253},
         }};
 
-        pl_matrix3x3_mul(&dovi_lms2rgb, &repr->dovi->linear);
+        // The inverse of the matching quantized forward matrix gives
+        // identity. An independently rounded HPE inverse introduces a tint.
+        if (repr->dovi->cb1_canonical_rgb)
+            dovi_lms2rgb = pl_matrix3x3_identity;
+        else
+            pl_matrix3x3_mul(&dovi_lms2rgb, &repr->dovi->linear);
         ident_t mat = sh_var(sh, (struct pl_shader_var) {
             .var = pl_var_mat3("lms2rgb"),
             .data = PL_TRANSPOSE_3X3(dovi_lms2rgb.m),
@@ -3653,11 +3673,13 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
 
     // Full path: convert input from normalized RGB to IPT
     ident_t rgb2lms_i = SH_MAT3(rgb2lms);
-    if ((creative || mapping || correction) && SH_PARAMS(sh).cb1_stable_pq)
+    const bool preserve_gray = explicit_tone ||
+        ((creative || mapping || correction) && SH_PARAMS(sh).cb1_stable_pq);
+    if (preserve_gray)
         GLSL("bool cb1_gray = color.r == color.g && color.g == color.b;\n");
     if (SH_PARAMS(sh).cb1_stable_pq) {
         GLSL("vec3 lms = "$" * color.rgb;\n", rgb2lms_i);
-        if (creative || mapping || correction)
+        if (preserve_gray)
             GLSL("if (cb1_gray) lms = color.rgb;\n");
         GLSL("vec3 lmspq = %f * lms;\n", PL_COLOR_SDR_WHITE / 10000);
         cb1_pq_oetf(sh, "lmspq");
@@ -3901,7 +3923,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         }
     }
 
-    if ((creative || mapping || correction) && SH_PARAMS(sh).cb1_stable_pq)
+    if (preserve_gray)
         GLSL("float cb1_mapped_neutral = ipt.x;\n");
 
     if (cb1_neutral_cm29 && need_tone_map) {
@@ -3992,25 +4014,26 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
     // Convert IPT back to linear RGB
     if (SH_PARAMS(sh).cb1_stable_pq) {
         GLSL("lmspq = "$" * ipt;\nlms = lmspq;\n", ipt2lms);
-        if (creative || mapping || correction)
+        if (preserve_gray)
             GLSL("if (cb1_gray) lms = vec3(cb1_mapped_neutral);\n");
         cb1_pq_eotf(sh, "lms");
         GLSL("lms *= %f;\ncolor.rgb = "$" * lms;\n", 10000 / PL_COLOR_SDR_WHITE, SH_MAT3(lms2rgb));
     } else {
-    GLSL("lmspq = "$" * ipt;                        \n"
-         "lms = pow(max(lmspq, 0.0), vec3(1.0/%f)); \n"
+    GLSL("lmspq = "$" * ipt;\n", ipt2lms);
+    if (preserve_gray)
+        GLSL("if (cb1_gray) lmspq = vec3(cb1_mapped_neutral);\n");
+    GLSL("lms = pow(max(lmspq, 0.0), vec3(1.0/%f)); \n"
          "lms = max(lms - vec3(%f), 0.0)            \n"
          "             / (vec3(%f) - %f * lms);     \n"
          "lms = pow(lms, vec3(1.0/%f));             \n"
          "lms *= %f;                                \n"
          "color.rgb = "$" * lms;                    \n",
-         ipt2lms,
          PQ_M2, PQ_C1, PQ_C2, PQ_C3, PQ_M1,
          10000 / PL_COLOR_SDR_WHITE,
          SH_MAT3(lms2rgb));
     }
 
-    if ((creative || mapping || correction) && SH_PARAMS(sh).cb1_stable_pq)
+    if (preserve_gray)
         GLSL("if (cb1_gray) color.rgb = lms;\n");
     if (cb1_direct_rgb_output && need_tone_map)
         GLSL("}\n");

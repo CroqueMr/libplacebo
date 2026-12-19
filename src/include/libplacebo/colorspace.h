@@ -197,6 +197,8 @@ struct pl_dovi_metadata {
     // Normalized BL pivots and EL units produced by the CB1 FFmpeg mapper.
 #define PL_HAVE_CB1_NORMALIZED_DOVI 1
     bool cb1_normalized;
+    // The player verified the exact BT.2020 YCC and RGB-to-LMS RPU pair.
+    bool cb1_canonical_rgb;
 };
 
 // Struct describing the underlying color system and representation. This

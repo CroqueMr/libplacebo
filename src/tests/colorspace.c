@@ -49,6 +49,27 @@ int main()
         cb1.nonlinear.m[c][c] = cb1.linear.m[c][c] = 1.0f;
         cb1.nonlinear_offset[c] = 0.5f;
     }
+    // Decoder planes use code / 2^depth. A reconstructed FEL plane uses
+    // normalized storage with the reciprocal factor applied to its offsets.
+    for (int depth = 10; depth <= 12; depth += 2) {
+        for (int normalized = 0; normalized <= 1; normalized++) {
+            struct pl_dovi_metadata codes = cb1;
+            codes.cb1_normalized = normalized;
+            const float scale = normalized ? 1 - ldexpf(1, -depth) : 1;
+            codes.nonlinear_offset[0] = scale / 16;
+            codes.nonlinear_offset[1] = codes.nonlinear_offset[2] = scale / 2;
+            struct pl_color_repr input = {
+                .sys = PL_COLOR_SYSTEM_DOLBYVISION, .dovi = &codes,
+                .bits = {.sample_depth = depth, .color_depth = depth},
+            };
+            float origin[3];
+            pl_transform3x3 tr = pl_color_repr_decode_origin(&input, NULL, origin);
+            for (int c = 0; c < 3; c++) {
+                REQUIRE(origin[c] == (c == 0 ? 1.0f / 16 : 0.5f));
+                REQUIRE(tr.c[c] == -origin[c]);
+            }
+        }
+    }
     for (int shift = 0; shift <= 6; shift += 6) {
         struct pl_color_repr repr = {
             .sys = PL_COLOR_SYSTEM_DOLBYVISION, .levels = PL_COLOR_LEVELS_FULL, .dovi = &cb1,
