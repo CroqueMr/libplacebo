@@ -1239,6 +1239,12 @@ static void run_pass(pl_dispatch dp, pl_shader sh, struct pass *pass)
 
 bool pl_dispatch_finish(pl_dispatch dp, const struct pl_dispatch_params *params)
 {
+    return pl_dispatch_finish_clipped(dp, params, NULL);
+}
+
+bool pl_dispatch_finish_clipped(pl_dispatch dp, const struct pl_dispatch_params *params,
+                                const pl_rect2d *clip)
+{
     pl_shader sh = *params->shader;
     bool ret = false;
     pl_mutex_lock(&dp->lock);
@@ -1341,6 +1347,12 @@ bool pl_dispatch_finish(pl_dispatch dp, const struct pl_dispatch_params *params)
     rc_norm.y0 = PL_MAX(rc_norm.y0, 0);
     rc_norm.x1 = PL_MIN(rc_norm.x1, tpars->w);
     rc_norm.y1 = PL_MIN(rc_norm.y1, tpars->h);
+    if (clip && !pl_shader_is_compute(sh)) {
+        rc_norm.x0 = PL_MAX(rc_norm.x0, clip->x0);
+        rc_norm.y0 = PL_MAX(rc_norm.y0, clip->y0);
+        rc_norm.x1 = PL_MIN(rc_norm.x1, clip->x1);
+        rc_norm.y1 = PL_MIN(rc_norm.y1, clip->y1);
+    }
     bool load = params->blend_params || !pl_rect2d_eq(rc_norm, full);
 
     struct pass *pass = finalize_pass(dp, sh, params->target, vert_idx,

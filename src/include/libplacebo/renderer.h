@@ -824,6 +824,12 @@ PL_API bool pl_render_image_cb1_curve_peak(pl_renderer rr, const struct pl_frame
     const struct pl_frame *target, const struct pl_render_params *params,
     const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4]);
 
+#define PL_HAVE_CB1_REFERENCE_REGION 1
+// Reconstruct a subregion on the original UHD reference grids. Pixels outside the
+// requested rectangle are undefined. Include the intended sampler's support.
+PL_API bool pl_render_image_cb1_reference_region(pl_renderer rr, const struct pl_frame *image,
+                const struct pl_frame *target, const struct pl_render_params *params, pl_rect2d region);
+
 PL_API bool pl_render_image_cb1_active_rows(pl_renderer rr, const struct pl_frame *image,
                             const struct pl_frame *target,
                             const struct pl_render_params *params, int active_y0, int active_y1);

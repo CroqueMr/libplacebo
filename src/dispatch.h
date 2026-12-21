@@ -18,6 +18,11 @@
 #pragma once
 
 #include "common.h"
+#include <libplacebo/dispatch.h>
+
+// Limit writes without changing viewport coordinates or sample phase.
+bool pl_dispatch_finish_clipped(pl_dispatch dp, const struct pl_dispatch_params *params,
+                                const pl_rect2d *clip);
 
 // Like `pl_dispatch_begin`, but has an extra `unique` parameter. If this is
 // true, the generated shader will be uniquely namespaced `unique` and may be
