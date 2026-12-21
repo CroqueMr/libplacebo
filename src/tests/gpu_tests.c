@@ -433,6 +433,41 @@ static void pl_cb1_chroma_tests(pl_gpu gpu, bool top_left)
     pl_tex_destroy(gpu, &dst.planes[0].texture);
 }
 
+static void pl_cb1_reference_clip_tests(pl_gpu gpu)
+{
+    enum { W = 15, H = 11 };
+    const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+        PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+    if (!fmt)
+        return;
+
+    // An asymmetric scissor must leave the sample grid and the guard pixels intact.
+    float pixels[H][W], result[H][W];
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            pixels[y][x] = y * W + x + 1;
+    pl_tex src = pl_tex_create(gpu, pl_tex_params(.w=W, .h=H, .format=fmt,
+        .sampleable=true, .initial_data=pixels));
+    pl_tex dst = pl_tex_create(gpu, pl_tex_params(.w=W, .h=H, .format=fmt,
+        .renderable=true, .host_readable=true, .initial_data=(float[H][W]){0}));
+    pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
+    REQUIRE(src && dst && dp);
+    const pl_rect2d clip = {3, 1, 12, 8};
+    pl_shader sh = pl_dispatch_begin(dp);
+    REQUIRE(pl_shader_sample_nearest(sh, pl_sample_src(.tex=src)));
+    REQUIRE(pl_dispatch_finish_clipped(dp, pl_dispatch_params(.shader=&sh, .target=dst), &clip));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex=dst, .ptr=result)));
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            bool inside = x >= clip.x0 && x < clip.x1 && y >= clip.y0 && y < clip.y1;
+            REQUIRE(result[y][x] == (inside ? pixels[y][x] : 0));
+        }
+    }
+    pl_dispatch_destroy(&dp);
+    pl_tex_destroy(gpu, &dst);
+    pl_tex_destroy(gpu, &src);
+}
+
 static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
 {
     if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430) ||
@@ -3301,6 +3336,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_shader_tests(gpu);
     pl_cb1_chroma_tests(gpu, true);
     pl_cb1_chroma_tests(gpu, false);
+    pl_cb1_reference_clip_tests(gpu);
     pl_cb1_dynamic_sampling_tests(gpu);
 #ifdef PL_HAVE_DOVI
     pl_dovi_tests(gpu);

@@ -374,6 +374,7 @@ struct pass_state {
     const float *studio_peak_rect;
     struct pl_render_info info; // for info callback
     float cb1_active_rows[2];
+    const pl_rect2d *reference_clip;
 
     // Represents the "current" image which we're in the process of rendering.
     // This is initially set by pass_read_image, and all of the subsequent
@@ -1880,6 +1881,21 @@ static bool skip_reference_rows(struct pass_state *pass, pl_shader sh, int divis
     return true;
 }
 
+static bool dispatch_reference_plane(struct pass_state *pass, pl_shader *sh, pl_tex tex)
+{
+    const struct pl_dispatch_params *params = pl_dispatch_params(.shader=sh, .target=tex);
+    if (!pass->reference_clip)
+        return pl_dispatch_finish(pass->rr->dp, params);
+
+    // Every intermediate keeps its native grid. Guard the vertical chroma
+    // taps and the EL horizontal filter in each intermediate's own units.
+    const pl_rect2d r = *pass->reference_clip;
+    const int dx = 3840 / tex->params.w, dy = 2160 / tex->params.h;
+    const pl_rect2d bounds = {r.x0 / dx - 8, r.y0 / dy - 8,
+                             PL_DIV_UP(r.x1, dx) + 8, PL_DIV_UP(r.y1, dy) + 8};
+    return pl_dispatch_finish_clipped(pass->rr->dp, params, &bounds);
+}
+
 static bool pass_read_dovi_reference(struct pass_state *pass)
 {
     const struct pl_cb1_dovi_reference *data=pass->params->cb1_dovi_reference;
@@ -1947,7 +1963,7 @@ static bool pass_read_dovi_reference(struct pass_state *pass)
             bool rows=packed_rows?skip_reference_rows(pass,sh,c?4:2):
                 c?skip_reference_rows(pass,sh,2):skip_inactive_rows(pass,sh,h,false);
             bool ok=vertical && rows && sh_dovi_reference_el_vertical(sh,data,image,c,packed_rows) &&
-                pl_dispatch_finish(pass->rr->dp,pl_dispatch_params(.shader=&sh,.target=vertical));
+                dispatch_reference_plane(pass,&sh,vertical);
             pl_dispatch_abort(pass->rr->dp,&sh);
             if (!ok) return false;
         }
@@ -1962,7 +1978,7 @@ static bool pass_read_dovi_reference(struct pass_state *pass)
         pl_shader sh=pl_dispatch_begin(pass->rr->dp);
         bool ok=planes[c] && skip_reference_rows(pass,sh,2) &&
             sh_dovi_reference_grid(sh,data,image,c,vertical,&pass->rr->cb1_mmr_state) &&
-            pl_dispatch_finish(pass->rr->dp,pl_dispatch_params(.shader=&sh,.target=planes[c]));
+            dispatch_reference_plane(pass,&sh,planes[c]);
         pl_dispatch_abort(pass->rr->dp,&sh);
         if (!ok) return false;
     }
@@ -1977,7 +1993,7 @@ static bool pass_read_dovi_reference(struct pass_state *pass)
     pl_shader sh=pl_dispatch_begin(pass->rr->dp);
     bool ok=chroma && (paired?skip_reference_rows(pass,sh,2):skip_inactive_rows(pass,sh,h,false)) &&
         sh_dovi_reference_chroma(sh,planes[1],data->output_depth,top_left,paired) &&
-        pl_dispatch_finish(pass->rr->dp,pl_dispatch_params(.shader=&sh,.target=chroma));
+        dispatch_reference_plane(pass,&sh,chroma);
     pl_dispatch_abort(pass->rr->dp,&sh);
     if (!ok) return false;
     pl_shader luma=pl_dispatch_begin_ex(pass->rr->dp,true);
@@ -3553,12 +3569,12 @@ static bool pass_output_target(struct pass_state *pass)
 
         bool ok = params->cb1_lldv_host ?
             cb1_dispatch_host_frame(rr, &sh, plane->texture, params->cb1_lldv_host) :
-            pl_dispatch_finish(rr->dp, pl_dispatch_params(
+            pl_dispatch_finish_clipped(rr->dp, pl_dispatch_params(
                 .shader = &sh,
                 .target = plane->texture,
                 .blend_params = params->blend_params,
                 .rect = plane_rect,
-            ));
+            ), pass->reference_clip);
 
         if (!ok)
             return false;
@@ -4119,7 +4135,8 @@ fix_params(struct pl_render_params *out, const struct pl_render_params *params)
 static bool render_image(pl_renderer rr, const struct pl_frame *pimage,
                      const struct pl_frame *ptarget,
                      const struct pl_render_params *params, int active_y0, int active_y1,
-                     const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4])
+                     const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4],
+                     const pl_rect2d *reference_clip)
 {
     struct pl_render_params fixed;
     params = fix_params(&fixed, params);
@@ -4135,6 +4152,7 @@ static bool render_image(pl_renderer rr, const struct pl_frame *pimage,
         .target = *ptarget,
         .info.stage = PL_RENDER_STAGE_FRAME,
         .cb1_active_rows = {active_y0, active_y1},
+        .reference_clip = reference_clip,
         .cb1_curve = curve,
         .studio_peak = peak,
         .studio_peak_rect = rect,
@@ -4175,7 +4193,7 @@ unsigned pl_cb1_chroma_filter_abi(void)
 bool pl_render_image(pl_renderer rr, const struct pl_frame *image,
                      const struct pl_frame *target, const struct pl_render_params *params)
 {
-    return render_image(rr, image, target, params, 0, 0, NULL, NULL, NULL);
+    return render_image(rr, image, target, params, 0, 0, NULL, NULL, NULL, NULL);
 }
 
 bool pl_render_image_cb1_curve(pl_renderer rr, const struct pl_frame *image,
@@ -4186,7 +4204,7 @@ bool pl_render_image_cb1_curve(pl_renderer rr, const struct pl_frame *image,
     // contract and reject an ambiguous request instead of dropping the curve.
     if (curve && (!image || !target || (params && params->lut) || image->lut || target->lut))
         return false;
-    return render_image(rr, image, target, params, 0, 0, curve, NULL, NULL);
+    return render_image(rr, image, target, params, 0, 0, curve, NULL, NULL, NULL);
 }
 
 bool pl_render_image_cb1_curve_peak(pl_renderer rr, const struct pl_frame *image,
@@ -4195,7 +4213,23 @@ bool pl_render_image_cb1_curve_peak(pl_renderer rr, const struct pl_frame *image
 {
     if (!peak) return pl_render_image_cb1_curve(rr,image,target,params,curve);
     if (!image || !target || (params && params->lut) || image->lut || target->lut) return false;
-    return render_image(rr,image,target,params,0,0,curve,peak,rect);
+    return render_image(rr,image,target,params,0,0,curve,peak,rect, NULL);
+}
+
+bool pl_render_image_cb1_reference_region(pl_renderer rr, const struct pl_frame *image,
+                const struct pl_frame *target, const struct pl_render_params *params, pl_rect2d region)
+{
+    if (!image || !target || !params || !params->cb1_dovi_reference ||
+        params->cb1_dovi_reference->contract != 2 ||
+        params->num_hooks || image->rotation || target->rotation || image->num_overlays ||
+        target->num_overlays || target->num_planes != 1 || target->planes[0].flipped ||
+        !target->planes[0].texture || target->planes[0].texture->params.w != 3840 ||
+        target->planes[0].texture->params.h != 2160 || image->crop.x0 || image->crop.y0 ||
+        image->crop.x1 != 3840 || image->crop.y1 != 2160 ||
+        !pl_rect2d_eq(image->crop, target->crop) || region.x0 < 0 || region.y0 < 0 ||
+        region.x1 > 3840 || region.y1 > 2160 || pl_rect_w(region) <= 0 || pl_rect_h(region) <= 0)
+        return false;
+    return render_image(rr, image, target, params, 0, 0, NULL, NULL, NULL, &region);
 }
 
 bool pl_render_image_cb1_active_rows(pl_renderer rr, const struct pl_frame *image,
@@ -4210,7 +4244,7 @@ bool pl_render_image_cb1_active_rows(pl_renderer rr, const struct pl_frame *imag
         target->planes[0].texture->params.w != 3840 || target->planes[0].texture->params.h != 2160 ||
         active_y0 < 0 || active_y1 > 2160 || active_y0 >= active_y1)
         return false;
-    return render_image(rr, image, target, params, active_y0, active_y1, NULL, NULL, NULL);
+    return render_image(rr, image, target, params, active_y0, active_y1, NULL, NULL, NULL, NULL);
 }
 
 const struct pl_frame *pl_frame_mix_current(const struct pl_frame_mix *mix)
