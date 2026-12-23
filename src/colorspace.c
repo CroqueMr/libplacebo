@@ -259,7 +259,7 @@ void pl_color_repr_limits(const struct pl_color_repr *repr,
         const int shift = col_bits + bits->bit_shift - 8;
         ymin = cmin = 16 << shift;
         ymax = 235 << shift;
-        cmax = 240 << shift;
+        cmax = repr->sys == PL_COLOR_SYSTEM_RGB ? ymax : 240 << shift;
     } else {
         ymin = cmin = 0;
         ymax = cmax = max_value;
