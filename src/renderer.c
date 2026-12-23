@@ -369,6 +369,7 @@ static inline enum plane_type detect_plane_type(const struct pl_plane *plane,
 }
 
 struct pass_state {
+    bool preserve_rgb_headroom;
     void *tmp;
     pl_renderer rr;
     const struct pl_render_params *params;
@@ -3225,8 +3226,16 @@ static bool pass_output_target(struct pass_state *pass)
                  comps, comps, SH_FLOAT(grid / scale), SH_FLOAT(1.0f / grid));
         }
 
+        // Encode limited RGB as usual, but permit the whole code range in
+        // display buffers that explicitly accept footroom and headroom.
+        struct pl_color_repr storage_repr = target->repr;
+        if (pass->preserve_rgb_headroom &&
+            storage_repr.sys == PL_COLOR_SYSTEM_RGB &&
+            storage_repr.levels == PL_COLOR_LEVELS_LIMITED &&
+            !pl_color_space_is_hdr(&target->color))
+            storage_repr.levels = PL_COLOR_LEVELS_FULL;
         swizzle_color(sh, plane->components, plane->component_mapping,
-                      params->blend_params, &target->repr,
+                      params->blend_params, &storage_repr,
                       plane->texture->params.format);
 
         pl_rect2d plane_rect = {
@@ -3835,9 +3844,9 @@ fix_params(struct pl_render_params *out, const struct pl_render_params *params)
     return out;
 }
 
-bool pl_render_image(pl_renderer rr, const struct pl_frame *pimage,
-                     const struct pl_frame *ptarget,
-                     const struct pl_render_params *params)
+static bool render_image(pl_renderer rr, const struct pl_frame *pimage,
+                         const struct pl_frame *ptarget,
+                         const struct pl_render_params *params, bool preserve_rgb_headroom)
 {
     struct pl_render_params fixed;
     params = fix_params(&fixed, params);
@@ -3846,6 +3855,7 @@ bool pl_render_image(pl_renderer rr, const struct pl_frame *pimage,
         return draw_empty_overlays(rr, ptarget, params);
 
     struct pass_state pass = {
+        .preserve_rgb_headroom = preserve_rgb_headroom,
         .rr = rr,
         .params = params,
         .image = *pimage,
@@ -3878,6 +3888,19 @@ error:
     PL_ERR(rr, "Failed rendering image!");
     pass_uninit(&pass);
     return false;
+}
+
+bool pl_render_image(pl_renderer rr, const struct pl_frame *image,
+                     const struct pl_frame *target, const struct pl_render_params *params)
+{
+    return render_image(rr, image, target, params, false);
+}
+
+bool pl_render_image_rgb_headroom(pl_renderer rr, const struct pl_frame *image,
+                                 const struct pl_frame *target,
+                                 const struct pl_render_params *params)
+{
+    return render_image(rr, image, target, params, true);
 }
 
 const struct pl_frame *pl_frame_mix_current(const struct pl_frame_mix *mix)

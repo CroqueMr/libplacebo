@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '421': 'add pl_render_image_rgb_headroom()',
       '420': 'add pl_frame_interp_params.bicubic',
       '419': 'add pl_frame_interp_fast_params',
       '418': 'replace PL_FRAME_INTERP_QUALITY/OCCLUSION by pl_frame_interp_params.visualize',

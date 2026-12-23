@@ -789,6 +789,13 @@ PL_API bool pl_render_image(pl_renderer rr, const struct pl_frame *image,
                             const struct pl_frame *target,
                             const struct pl_render_params *params);
 
+// Like pl_render_image(), but retain the representable range of a limited-range
+// SDR RGB target. This preserves footroom and headroom for display playback.
+// The range encoding itself, alpha and non-SDR/RGB targets are unchanged.
+PL_API bool pl_render_image_rgb_headroom(pl_renderer rr, const struct pl_frame *image,
+                                         const struct pl_frame *target,
+                                         const struct pl_render_params *params);
+
 // Flushes the internal state of this renderer. This is normally not needed,
 // even if the image parameters, colorspace or target configuration change,
 // since libplacebo will internally detect such circumstances and recreate
