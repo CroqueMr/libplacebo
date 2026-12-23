@@ -373,6 +373,17 @@ int main()
         float min[4], max[4];
     } limit_tests[] = {
         {
+            .repr.sys = PL_COLOR_SYSTEM_RGB,
+            .repr.levels = PL_COLOR_LEVELS_LIMITED,
+            .min  = BITVALUES(8,  16,  16,  16,   0),
+            .max  = BITVALUES(8, 235, 235, 235, 255),
+        }, {
+            .repr.sys = PL_COLOR_SYSTEM_RGB,
+            .repr.levels = PL_COLOR_LEVELS_LIMITED,
+            .repr.bits = { .color_depth = 10, .sample_depth = 16, .bit_shift = 6 },
+            .min  = BITVALUES(16,  4096,  4096,  4096,     0),
+            .max  = BITVALUES(16, 60160, 60160, 60160, 65472),
+        }, {
             .repr.levels = PL_COLOR_LEVELS_LIMITED,
             .min  = BITVALUES(8,  16,  16,  16,   0),
             .max  = BITVALUES(8, 235, 240, 240, 255),
