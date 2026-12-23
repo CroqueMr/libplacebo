@@ -58,6 +58,7 @@ bool pl_tone_map_params_equal(const struct pl_tone_map_params *a,
            a->input_max == b->input_max &&
            a->input_avg == b->input_avg &&
            a->input_avg_present == b->input_avg_present &&
+           a->cb1_l3_mid == b->cb1_l3_mid &&
            a->output_min == b->output_min &&
            a->output_max == b->output_max &&
            constants_equal(&a->constants, &b->constants) &&
@@ -464,7 +465,21 @@ static void st2094_10(float *lut, const struct pl_tone_map_params *params)
 
     const float y1 = params->output_min;
     const float y3 = params->output_max;
-    const float y2 = dst_knee;
+    float y2 = dst_knee;
+
+    // Move only the destination knee. For the normalized ST 2094-10
+    // rational f(t) = a*t / (1 + (a-1)*t), a is the ratio of knee odds.
+    // Interpolate its log towards unit black slope (lift) or proportional
+    // scaling (darken). Both bounds converge as compression disappears.
+    if (params->cb1_l3_mid && params->input_avg_present && x1 == y1 && x3 > y3 &&
+        x1 < x2 && x2 < x3 && y1 < y2 && y2 < y3) {
+        const double odds = (double) (x2 - x1) / (x3 - x2);
+        const double a = (y2 - y1) / ((y3 - y2) * odds);
+        const double limit = params->cb1_l3_mid < 0 ? (x3 - x1) / (y3 - y1) : 1;
+        const double weight = fmin(1.0, fabs(params->cb1_l3_mid / 2048.0));
+        const double shifted = a * pow(limit / a, weight);
+        y2 = y1 + (y3 - y1) * (shifted * odds) / (1 + shifted * odds);
+    }
 
     const pl_matrix3x3 cmat = {{
         { x2*x3*(y2 - y3), x1*x3*(y3 - y1), x1*x2*(y1 - y2) },
