@@ -366,6 +366,7 @@ static inline enum plane_type detect_plane_type(const struct pl_plane *plane,
 }
 
 struct pass_state {
+    bool preserve_rgb_headroom;
     void *tmp;
     pl_renderer rr;
     const struct pl_render_params *params;
@@ -3543,8 +3544,16 @@ static bool pass_output_target(struct pass_state *pass)
                  comps, comps, SH_FLOAT(grid / scale), SH_FLOAT(1.0f / grid));
         }
 
+        // Encode limited RGB as usual, but permit the whole code range in
+        // display buffers that explicitly accept footroom and headroom.
+        struct pl_color_repr storage_repr = target->repr;
+        if (pass->preserve_rgb_headroom &&
+            storage_repr.sys == PL_COLOR_SYSTEM_RGB &&
+            storage_repr.levels == PL_COLOR_LEVELS_LIMITED &&
+            !pl_color_space_is_hdr(&target->color))
+            storage_repr.levels = PL_COLOR_LEVELS_FULL;
         swizzle_color(sh, plane->components, plane->component_mapping,
-                      params->blend_params, &target->repr,
+                      params->blend_params, &storage_repr,
                       plane->texture->params.format);
 
         pl_rect2d plane_rect = {
@@ -4136,7 +4145,7 @@ static bool render_image(pl_renderer rr, const struct pl_frame *pimage,
                      const struct pl_frame *ptarget,
                      const struct pl_render_params *params, int active_y0, int active_y1,
                      const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4],
-                     const pl_rect2d *reference_clip)
+                     const pl_rect2d *reference_clip, bool preserve_rgb_headroom)
 {
     struct pl_render_params fixed;
     params = fix_params(&fixed, params);
@@ -4146,6 +4155,7 @@ static bool render_image(pl_renderer rr, const struct pl_frame *pimage,
         return draw_empty_overlays(rr, ptarget, params);
 
     struct pass_state pass = {
+        .preserve_rgb_headroom = preserve_rgb_headroom,
         .rr = rr,
         .params = params,
         .image = *pimage,
@@ -4193,7 +4203,14 @@ unsigned pl_cb1_chroma_filter_abi(void)
 bool pl_render_image(pl_renderer rr, const struct pl_frame *image,
                      const struct pl_frame *target, const struct pl_render_params *params)
 {
-    return render_image(rr, image, target, params, 0, 0, NULL, NULL, NULL, NULL);
+    return render_image(rr, image, target, params, 0, 0, NULL, NULL, NULL, NULL, false);
+}
+
+bool pl_render_image_rgb_headroom(pl_renderer rr, const struct pl_frame *image,
+                                 const struct pl_frame *target,
+                                 const struct pl_render_params *params)
+{
+    return render_image(rr, image, target, params, 0, 0, NULL, NULL, NULL, NULL, true);
 }
 
 bool pl_render_image_cb1_curve(pl_renderer rr, const struct pl_frame *image,
@@ -4204,7 +4221,7 @@ bool pl_render_image_cb1_curve(pl_renderer rr, const struct pl_frame *image,
     // contract and reject an ambiguous request instead of dropping the curve.
     if (curve && (!image || !target || (params && params->lut) || image->lut || target->lut))
         return false;
-    return render_image(rr, image, target, params, 0, 0, curve, NULL, NULL, NULL);
+    return render_image(rr, image, target, params, 0, 0, curve, NULL, NULL, NULL, false);
 }
 
 bool pl_render_image_cb1_curve_peak(pl_renderer rr, const struct pl_frame *image,
@@ -4213,7 +4230,7 @@ bool pl_render_image_cb1_curve_peak(pl_renderer rr, const struct pl_frame *image
 {
     if (!peak) return pl_render_image_cb1_curve(rr,image,target,params,curve);
     if (!image || !target || (params && params->lut) || image->lut || target->lut) return false;
-    return render_image(rr,image,target,params,0,0,curve,peak,rect, NULL);
+    return render_image(rr,image,target,params,0,0,curve,peak,rect, NULL, false);
 }
 
 bool pl_render_image_cb1_reference_region(pl_renderer rr, const struct pl_frame *image,
@@ -4229,7 +4246,7 @@ bool pl_render_image_cb1_reference_region(pl_renderer rr, const struct pl_frame 
         !pl_rect2d_eq(image->crop, target->crop) || region.x0 < 0 || region.y0 < 0 ||
         region.x1 > 3840 || region.y1 > 2160 || pl_rect_w(region) <= 0 || pl_rect_h(region) <= 0)
         return false;
-    return render_image(rr, image, target, params, 0, 0, NULL, NULL, NULL, &region);
+    return render_image(rr, image, target, params, 0, 0, NULL, NULL, NULL, &region, false);
 }
 
 bool pl_render_image_cb1_active_rows(pl_renderer rr, const struct pl_frame *image,
@@ -4244,7 +4261,7 @@ bool pl_render_image_cb1_active_rows(pl_renderer rr, const struct pl_frame *imag
         target->planes[0].texture->params.w != 3840 || target->planes[0].texture->params.h != 2160 ||
         active_y0 < 0 || active_y1 > 2160 || active_y0 >= active_y1)
         return false;
-    return render_image(rr, image, target, params, active_y0, active_y1, NULL, NULL, NULL, NULL);
+    return render_image(rr, image, target, params, active_y0, active_y1, NULL, NULL, NULL, NULL, false);
 }
 
 const struct pl_frame *pl_frame_mix_current(const struct pl_frame_mix *mix)
