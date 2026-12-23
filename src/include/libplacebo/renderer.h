@@ -810,6 +810,13 @@ PL_API bool pl_render_image(pl_renderer rr, const struct pl_frame *image,
                             const struct pl_frame *target,
                             const struct pl_render_params *params);
 
+// Like pl_render_image(), but retain the representable range of a limited-range
+// SDR RGB target. This preserves footroom and headroom for display playback.
+// The range encoding itself, alpha and non-SDR/RGB targets are unchanged.
+PL_API bool pl_render_image_rgb_headroom(pl_renderer rr, const struct pl_frame *image,
+                                         const struct pl_frame *target,
+                                         const struct pl_render_params *params);
+
 // CB1 full-raster 4K transport only. The output hook must replace all rows
 // outside [active_y0, active_y1), including any subtitle/background composition.
 // Intermediate separable plane scalers may omit those rows. Active filtering

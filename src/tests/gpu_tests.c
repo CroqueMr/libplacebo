@@ -2340,6 +2340,96 @@ error:
     pl_tex_destroy(gpu, &fbo_tex);
 }
 
+static void pl_render_rgb_headroom_tests(pl_gpu gpu)
+{
+    printf("pl_render_rgb_headroom_tests:\n");
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
+        PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+    if (!fmt || fmt->component_depth[0] != 16)
+        return;
+
+    static const int codes[] = {0, 15, 16, 17, 128, 234, 235, 236, 240, 250, 254};
+    enum { n = PL_ARRAY_SIZE(codes) };
+    uint16_t pixels[n][4], out[2*n][4], reference[2*n][4];
+    pl_tex src = pl_tex_create(gpu, pl_tex_params(
+        .w = n, .h = 1, .format = fmt, .sampleable = true, .host_writable = true,
+    ));
+    pl_tex dst = pl_tex_create(gpu, pl_tex_params(
+        .w = 2*n, .h = 1, .format = fmt, .renderable = true, .host_readable = true,
+    ));
+    pl_renderer rr = pl_renderer_create(gpu->log, gpu);
+    REQUIRE(src && dst && rr);
+    struct pl_frame image = {
+        .num_planes = 1,
+        .planes = {{.texture = src, .components = 3, .component_mapping = {0, 1, 2}}},
+        .repr = {.sys = PL_COLOR_SYSTEM_BT_709, .levels = PL_COLOR_LEVELS_LIMITED},
+        .color = pl_color_space_bt709,
+    };
+    struct pl_frame target = {
+        .num_planes = 1,
+        .planes = {{.texture = dst, .components = 3, .component_mapping = {0, 1, 2}}},
+        .repr = {.sys = PL_COLOR_SYSTEM_RGB, .levels = PL_COLOR_LEVELS_LIMITED},
+        .color = pl_color_space_bt709,
+    };
+    struct pl_render_params params = pl_render_fast_params;
+    params.upscaler = &pl_filter_nearest;
+    params.dither_params = NULL;
+
+    for (int depth = 8; depth <= 10; depth += 2) {
+        image.repr.bits = target.repr.bits = (struct pl_bit_encoding) {
+            .sample_depth = 16, .color_depth = depth, .bit_shift = 16 - depth,
+        };
+        for (int i = 0; i < n; i++) {
+            pixels[i][0] = codes[i] << 8;
+            pixels[i][1] = pixels[i][2] = 128 << 8;
+            pixels[i][3] = 0xFFFF;
+        }
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(.tex = src, .ptr = pixels)));
+
+        // The default path still clamps to nominal video levels.
+        REQUIRE(pl_render_image(rr, &image, &target, &params));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = dst, .ptr = out)));
+        for (int c = 0; c < 3; c++) {
+            REQUIRE_CMP(out[0][c], ==, 16 << 8, "d");
+            REQUIRE_CMP(out[2*n-1][c], ==, 235 << 8, "d");
+        }
+
+        REQUIRE(pl_render_image_rgb_headroom(rr, &image, &target, &params));
+        REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = dst, .ptr = out)));
+        // The YCbCr/RGB round trip may differ by one code from rounding.
+        for (int i = 0; i < 2*n; i++)
+            for (int c = 0; c < 3; c++)
+                REQUIRE_CMP(abs((int) out[i][c] - (codes[i / 2] << 8)),
+                            <=, 1 << (16 - depth), "d");
+
+        // Explicit headroom is a presentation choice restricted to SDR RGB.
+        // Full-range RGB, limited YCbCr and HDR retain their existing policy.
+        const struct pl_frame controls[] = {
+            { .repr = pl_color_repr_rgb, .color = pl_color_space_bt709 },
+            { .repr = {.sys = PL_COLOR_SYSTEM_BT_709, .levels = PL_COLOR_LEVELS_LIMITED},
+              .color = pl_color_space_bt709 },
+            { .repr = {.sys = PL_COLOR_SYSTEM_RGB, .levels = PL_COLOR_LEVELS_LIMITED},
+              .color = pl_color_space_hdr10 },
+        };
+        for (int i = 0; i < PL_ARRAY_SIZE(controls); i++) {
+            struct pl_frame control = target;
+            control.repr = controls[i].repr;
+            control.repr.bits = target.repr.bits;
+            control.color = controls[i].color;
+            REQUIRE(pl_render_image(rr, &image, &control, &params));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = dst, .ptr = reference)));
+            REQUIRE(pl_render_image_rgb_headroom(rr, &image, &control, &params));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = dst, .ptr = out)));
+            REQUIRE(!memcmp(reference, out, sizeof(out)));
+        }
+    }
+
+    pl_renderer_destroy(&rr);
+    pl_tex_destroy(gpu, &src);
+    pl_tex_destroy(gpu, &dst);
+}
+
 // The deband grain is relative to the reference white of the image. An SDR
 // signal peaks at its white, whatever luminance that is tagged with, so the
 // grain must not depend on it. An HDR signal gets the grain scaled down by its
@@ -3345,6 +3435,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_render_tests(gpu);
     pl_render_offset_tests(gpu);
     pl_render_bits_tests(gpu);
+    pl_render_rgb_headroom_tests(gpu);
     pl_render_deband_tests(gpu);
     pl_ycbcr_tests(gpu);
 
