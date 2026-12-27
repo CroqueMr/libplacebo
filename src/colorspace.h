@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <math.h>
 #include <libplacebo/colorspace.h>
 
 // Optionally return the black and neutral codes in input texture units.
@@ -41,6 +42,12 @@ static const float PQ_M1 = 2610./4096 * 1./4,
                    PQ_C1 = 3424./4096,
                    PQ_C2 = 2413./4096 * 32,
                    PQ_C3 = 2392./4096 * 32;
+
+static inline double cm4_linear(double pq)
+{
+    const double v = pow(pq, 1.0 / PQ_M2);
+    return pow(fmax(0, v - PQ_C1) / (PQ_C2 - PQ_C3 * v), 1.0 / PQ_M1);
+}
 
 // Common constants for ARIB STD-B67 (HLG)
 static const float HLG_A = 0.17883277,

@@ -853,6 +853,52 @@ static void pl_shader_tests(pl_gpu gpu)
         pl_shader_obj_destroy(&state);
     }
 
+    // A neutral ST 2094-10 endpoint is a physical display bound. Interior
+    // values at the display peak still undergo source-to-display compression.
+    {
+        pl_shader_obj state = NULL;
+        const float black = 0.283f, white = 932.0f;
+        const float floor_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, black);
+        struct pl_tone_map_params tone = {
+            .function = &pl_tone_map_st2094_10,
+            .constants = {PL_TONE_MAP_CONSTANTS},
+            .input_scaling = PL_HDR_PQ,
+            .output_scaling = PL_HDR_PQ,
+            .input_min = floor_pq, .output_min = floor_pq,
+            .input_max = 3677 / 4095.0f, .input_avg = 2290 / 4095.0f,
+            .output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, white),
+            .lut_size = 1024,
+        };
+        struct pl_color_map_args args = {
+            .src = pl_color_space_hdr10, .dst = pl_color_space_hdr10,
+            .state = &state, .prelinearized = true, .cb1_tone_map = &tone,
+            .cb1_cm4 = {.active = true, .has_scene_avg = true, .max_pq = 3677},
+            .cb1_tone_black_nits = black,
+        };
+        args.src.hdr.max_luma = 10000;
+        args.dst.hdr.max_luma = white;
+        args.dst.hdr.min_luma = PL_COLOR_HDR_BLACK;
+        args.dst.transfer = PL_COLOR_TRC_LINEAR;
+        sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+            .body = "color = vec4(vec3(gl_FragCoord.x < 1.0 ? 0.0 : "
+                    "gl_FragCoord.x < 2.0 ? 932.0 / 203.0 : 3831.21 / 203.0), 1.0);",
+            .input = PL_SHADER_SIG_NONE,
+            .output = PL_SHADER_SIG_COLOR,
+        }));
+        pl_shader_color_map_cb1_expert(sh, NULL, &args, NULL, 0);
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+        float pixels[FBO_H][FBO_W][4];
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = pixels)));
+        for (int c = 0; c < 3; c++) {
+            REQUIRE(pixels[0][0][c] == black / PL_COLOR_SDR_WHITE);
+            REQUIRE(pixels[0][1][c] > pixels[0][0][c]);
+            REQUIRE(pixels[0][1][c] < pixels[0][2][c]);
+            REQUIRE(pixels[0][2][c] == white / PL_COLOR_SDR_WHITE);
+        }
+        pl_shader_obj_destroy(&state);
+    }
+
     // A one-code step to either scene endpoint must keep the authored Mid trim.
     {
         pl_shader_obj state = NULL;
