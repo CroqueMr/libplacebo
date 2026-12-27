@@ -2462,6 +2462,73 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
     }
 }
 
+static bool valid_expert_tone(const struct pl_tone_map_params *p)
+{
+    return !(p->input_scaling != PL_HDR_PQ || p->output_scaling != PL_HDR_PQ ||
+             (p->function != &pl_tone_map_st2094_10 && p->function != &pl_tone_map_clip) ||
+             !isfinite(p->input_min) || !isfinite(p->input_max) || !isfinite(p->input_avg) ||
+             !isfinite(p->output_min) || !isfinite(p->output_max) ||
+             p->input_min < 0 || p->input_min > p->output_min ||
+             p->input_max <= p->input_min || p->input_max > 1 ||
+             p->input_avg < 0 || p->input_avg > p->input_max ||
+             p->output_min < 0 || p->output_min >= p->output_max ||
+             p->output_max > p->input_max || p->lut_size < 2 || p->lut_size > 65536 ||
+             p->param != 0 || !isfinite(p->constants.knee_adaptation) ||
+             !isfinite(p->constants.knee_minimum) || !isfinite(p->constants.knee_maximum) ||
+             !isfinite(p->constants.knee_default) ||
+             p->constants.knee_adaptation < 0 || p->constants.knee_adaptation > 1 ||
+             p->constants.knee_minimum <= 0 || p->constants.knee_minimum >= .5f ||
+             p->constants.knee_maximum <= .5f || p->constants.knee_maximum >= 1 ||
+             p->constants.knee_default < p->constants.knee_minimum ||
+             p->constants.knee_default > p->constants.knee_maximum);
+}
+
+double pl_cb1_cm4_tone_sample(const struct pl_color_map_args *args,
+                             float shadow_offset, float mid_bias, double pq)
+{
+    const struct pl_tone_map_params *t = args ? args->cb1_tone_map : NULL;
+    if (!t || !args->cb1_cm4.active || !valid_expert_tone(t) || t->lut_size > 4096 ||
+        !isfinite(pq) || !isfinite(shadow_offset) || fabsf(shadow_offset) > 1 ||
+        (shadow_offset && t->function != &pl_tone_map_st2094_10) ||
+        !isfinite(mid_bias) || fabsf(mid_bias) > 0.5f || args->cb1_cm4.max_pq > 4095 ||
+        args->cb1_cm4.min_pq > args->cb1_cm4.max_pq)
+        return NAN;
+
+    bool sop = false;
+    for (int i = 0; i < 3; i++) {
+        if (!isfinite(args->cb1_tone_shape[i]) || fabsf(args->cb1_tone_shape[i]) > 1)
+            return NAN;
+        sop |= args->cb1_tone_shape[i] != 0;
+    }
+
+    const double u = (pq - t->input_min) / (t->input_max - t->input_min);
+    const double pos = PL_CLAMP(u, 0, 1) * (t->lut_size - 1);
+    const size_t lo = PL_MIN((size_t) pos, t->lut_size - 2);
+    if (!mid_bias && (!shadow_offset || lo >= (t->lut_size - 1) / 4)) {
+        // Match the native LUT grid even when only two nodes are needed.
+        float y[2];
+        for (size_t i = 0; i < 2; i++) {
+            float x = (float) (lo + i) / (t->lut_size - 1);
+            y[i] = pl_tone_map_sample(PL_MIX(t->input_min, t->input_max, x), t);
+            if (sop) {
+                const double low = t->output_min, range = t->output_max - low;
+                y[i] = low + range * cm4_sop((y[i] - low) / range, args->cb1_tone_shape);
+            }
+        }
+        return PL_MIX(y[0], y[1], pos - lo);
+    }
+
+    // The contrast bound depends on neighbouring slopes across the whole LUT.
+    float lut[4096];
+    struct tone_lut_params p = {
+        .tone = *t, .cm4 = args->cb1_cm4, .mid_bias = mid_bias,
+        .shadow_offset = shadow_offset, .exposure = 1,
+    };
+    memcpy(p.shape, args->cb1_tone_shape, sizeof(p.shape));
+    fill_tone_lut(lut, &(struct sh_lut_params){.priv = &p});
+    return PL_MIX(lut[lo], lut[lo + 1], pos - lo);
+}
+
 static void fill_display_curve(void *data, const struct sh_lut_params *params)
 {
     const struct tone_lut_params *p = params->priv;
@@ -3196,28 +3263,9 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         SH_FAIL(sh, "CB1 Expert curve controls require an explicit curve");
         return;
     }
-    if (explicit_tone) {
-        const struct pl_tone_map_params *p = explicit_tone;
-        if (!args->state || p->input_scaling != PL_HDR_PQ || p->output_scaling != PL_HDR_PQ ||
-            (p->function != &pl_tone_map_st2094_10 && p->function != &pl_tone_map_clip) ||
-            !isfinite(p->input_min) || !isfinite(p->input_max) || !isfinite(p->input_avg) ||
-            !isfinite(p->output_min) || !isfinite(p->output_max) ||
-            p->input_min < 0 || p->input_min > p->output_min ||
-            p->input_max <= p->input_min || p->input_max > 1 ||
-            p->input_avg < 0 || p->input_avg > p->input_max ||
-            p->output_min < 0 || p->output_min >= p->output_max ||
-            p->output_max > p->input_max || p->lut_size < 2 || p->lut_size > 65536 ||
-            p->param != 0 || !isfinite(p->constants.knee_adaptation) ||
-            !isfinite(p->constants.knee_minimum) || !isfinite(p->constants.knee_maximum) ||
-            !isfinite(p->constants.knee_default) ||
-            p->constants.knee_adaptation < 0 || p->constants.knee_adaptation > 1 ||
-            p->constants.knee_minimum <= 0 || p->constants.knee_minimum >= .5f ||
-            p->constants.knee_maximum <= .5f || p->constants.knee_maximum >= 1 ||
-            p->constants.knee_default < p->constants.knee_minimum ||
-            p->constants.knee_default > p->constants.knee_maximum) {
-            SH_FAIL(sh, "Invalid explicit CB1 Expert tone curve or missing LUT state");
-            return;
-        }
+    if (explicit_tone && (!args->state || !valid_expert_tone(explicit_tone))) {
+        SH_FAIL(sh, "Invalid explicit CB1 Expert tone curve or missing LUT state");
+        return;
     }
 
     struct pl_color_space src = args->src, dst = args->dst;

@@ -564,6 +564,11 @@ PL_API void pl_shader_color_map_cb1_expert_mid_contrast(pl_shader sh,
     const struct pl_color_map_params *params, const struct pl_color_map_args *args,
     const struct pl_cb1_luminance_curve *curve, float shadow_offset, float mid_bias);
 
+// Sample the native CM4 PQ LUT before user corrections, without GPU state.
+// Supports up to 4096 entries. Returns NAN for invalid arguments.
+PL_API double pl_cb1_cm4_tone_sample(const struct pl_color_map_args *args,
+    float shadow_offset, float mid_bias, double pq);
+
 PL_API void pl_shader_color_map_cb1_curve_peak(pl_shader sh, const struct pl_color_map_params *params,
     const struct pl_color_map_args *args, const struct pl_cb1_luminance_curve *curve, pl_buf peak, const float rect[4]);
 
