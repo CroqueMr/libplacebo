@@ -750,7 +750,9 @@ void pl_shader_decode_color_ex(pl_shader sh,
         });
 
         // PQ EOTF
-        if (!repr->dovi->cb1_normalized)
+        // Chroma reconstruction can overshoot the signal domain. Bound
+        // nonlinear components before LMS mixing, preserving linear headroom.
+        if (!repr->dovi->cb1_normalized || repr->dovi->cb1_signal_pq)
             GLSL("color.rgb = clamp(color.rgb, 0.0, 1.0); \n");
         bool coarse_decode=cb1_colour_lookup(sh,args->cb1_processing,false);
         // A matched RPU matrix leaves the original PQ codes intact. Avoid
@@ -1438,6 +1440,7 @@ struct sh_color_map_obj {
         struct pl_cb1_luminance_curve authored;
         pl_shader_obj lut;
         bool neutral;
+        float cap;
     } display_curve;
 
     struct {
@@ -2137,6 +2140,7 @@ struct tone_lut_params {
     struct pl_cb1_cm4 cm4;
     struct pl_cb1_luminance_curve correction;
     float exposure;
+    float display_cap;
     unsigned mapping;
     float mastering_peak, reference_white, target_peak;
     struct pl_cb1_compressor compressor;
@@ -2547,18 +2551,34 @@ static void fill_display_curve(void *data, const struct sh_lut_params *params)
 {
     const struct tone_lut_params *p = params->priv;
     float *values = data;
-    const float step = p->tone.output_max / (params->width - 1);
+    // Resolve the shader's gain on the same display interval used to
+    // validate the knots. The public CPU table retains its zero origin.
+    const float low = p->display_cap > 0 ? p->tone.output_min : 0;
+    const unsigned last = params->width - 1;
+    const float step = (p->tone.output_max - low) / last;
     for (unsigned i = 0; i < params->width; i++)
-        values[i] = i * step;
+        values[i] = low + i * step;
+    if (p->display_cap > 0)
+        values[last] = p->tone.output_max;
     *p->valid = cb1_apply_curve(values, params->width, &p->correction);
     // Linear gain in an output-PQ addressed LUT. The mapper can preserve
     // chromaticity in one multiply instead of decoding PQ for each pixel.
-    for (unsigned i = 1; i < params->width; i++) {
+    for (unsigned i = low > 0 ? 0 : 1; i < params->width; i++) {
         float pq = PL_CLAMP(values[i], p->tone.output_min, p->tone.output_max);
         values[i] = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pq) /
-                    pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, i * step);
+                    pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, low + i * step);
     }
-    values[0] = values[1];
+    if (low == 0)
+        values[0] = values[1];
+    else if (p->correction.count &&
+             pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, p->correction.output[0]) == low)
+        values[0] = 1;
+    // Keep an authored white exact at a transport rounding boundary.
+    if (p->display_cap > 0 && p->correction.count) {
+        const float white = p->correction.output[p->correction.count - 1];
+        const float floor = cb1_clip_bound(low, p->correction.output[0]);
+        values[last] = fminf(1, fmaxf(floor, white / PL_COLOR_SDR_WHITE) / p->display_cap);
+    }
 }
 
 static struct pl_tone_map_params cb1_display_reference(
@@ -2615,11 +2635,12 @@ bool pl_shader_cb1_display_curve_at_cap(pl_shader sh, pl_shader_obj *state,
     if (!obj)
         return false;
     struct pl_tone_map_params ref = cb1_display_reference(authored, tone);
-    const bool changed = !pl_tone_map_params_equal(&ref, &obj->display_curve.reference) ||
+    const bool changed = linear_cap != obj->display_curve.cap ||
+                         !pl_tone_map_params_equal(&ref, &obj->display_curve.reference) ||
                          !cb1_curve_equal(authored, &obj->display_curve.authored);
 
     bool valid = true;
-    struct tone_lut_params lut_params = {.tone=ref, .valid=&valid};
+    struct tone_lut_params lut_params = {.tone=ref, .valid=&valid, .display_cap=linear_cap};
     if (changed && !cb1_calibrate_curve(authored, &ref, &lut_params.correction))
         return false;
     const bool neutral = changed ? !lut_params.correction.count : obj->display_curve.neutral;
@@ -2627,6 +2648,7 @@ bool pl_shader_cb1_display_curve_at_cap(pl_shader sh, pl_shader_obj *state,
         obj->display_curve.reference = ref;
         obj->display_curve.authored = *authored;
         obj->display_curve.neutral = true;
+        obj->display_curve.cap = linear_cap;
         return true;
     }
 
@@ -2648,6 +2670,7 @@ bool pl_shader_cb1_display_curve_at_cap(pl_shader sh, pl_shader_obj *state,
     obj->display_curve.reference = ref;
     obj->display_curve.authored = *authored;
     obj->display_curve.neutral = false;
+    obj->display_curve.cap = linear_cap;
 
     const pl_matrix3x3 xyz = pl_get_rgb2xyz_matrix(primaries);
     const float peak = linear_cap>0 ? linear_cap :
@@ -2657,12 +2680,34 @@ bool pl_shader_cb1_display_curve_at_cap(pl_shader sh, pl_shader_obj *state,
          SH_FLOAT_DYN(xyz.m[1][0]), SH_FLOAT_DYN(xyz.m[1][1]), SH_FLOAT_DYN(xyz.m[1][2]),
          PL_COLOR_SDR_WHITE / 10000);
     cb1_pq_oetf(sh, "cb1_y_pq");
-    GLSL("float cb1_gain = "$"(clamp(cb1_y_pq.x * "$", 0.0, 1.0));\n"
+    const float low = linear_cap > 0 ? ref.output_min : 0;
+    GLSL("float cb1_pos = clamp((cb1_y_pq.x - "$") * "$", 0.0, 1.0);\n",
+         SH_FLOAT_DYN(low), SH_FLOAT_DYN(1 / (ref.output_max - low)));
+    // Keep neutral endpoints on their texels when GPU PQ encoding
+    // rounds toward the interior relative to the CPU-generated grid.
+    const float floor = low > 0 ? cb1_clip_bound(low, authored->output[0]) : 0;
+    if (low > 0)
+        GLSL("if (all(lessThanEqual(color.rgb, vec3("$")))) cb1_pos = 0.0;\n",
+             SH_FLOAT_DYN(floor));
+    if (linear_cap > 0)
+        GLSL("if (all(greaterThanEqual(color.rgb, vec3("$")))) cb1_pos = 1.0;\n",
+             SH_FLOAT_DYN(peak));
+    GLSL("float cb1_gain = "$"(cb1_pos);\n", lut);
+    if (linear_cap > 0) {
+        // Interpolating a gain can overshoot even on a constant-light
+        // segment. The monotone profile bounds luminance, not each channel.
+        const float black = PL_CLAMP(authored->output[0] / PL_COLOR_SDR_WHITE, floor, peak);
+        const float white = PL_CLAMP(authored->output[authored->count - 1] / PL_COLOR_SDR_WHITE,
+                                     black, peak);
+        GLSL("if (cb1_y > 0.0) cb1_gain = clamp(cb1_y * cb1_gain, "$", "$") / cb1_y;\n",
+             SH_FLOAT_DYN(black), SH_FLOAT_DYN(white));
+    }
+    GLSL(
          "float cb1_max = max(max(color.r, color.g), color.b);\n"
          "float cb1_limit = "$" / max(cb1_max, 1e-8);\n"
          "bvec3 cb1_top = equal(color.rgb,vec3(cb1_max));\n"
          "color.rgb *= min(cb1_gain,cb1_limit);\n",
-         lut, SH_FLOAT_DYN(1 / ref.output_max), SH_FLOAT_DYN(peak));
+         SH_FLOAT_DYN(peak));
     if (linear_cap>0)
         GLSL("if(cb1_gain>=cb1_limit && cb1_max>0.0) "
              "color.rgb=mix(color.rgb,vec3("$"),cb1_top);\n",SH_FLOAT_DYN(peak));

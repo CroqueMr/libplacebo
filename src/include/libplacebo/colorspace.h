@@ -199,6 +199,8 @@ struct pl_dovi_metadata {
     bool cb1_normalized;
     // The player verified the exact BT.2020 YCC and RGB-to-LMS RPU pair.
     bool cb1_canonical_rgb;
+    // The nonlinear matrix produces signal PQ, even from normalized samples.
+    bool cb1_signal_pq;
 };
 
 // Struct describing the underlying color system and representation. This
