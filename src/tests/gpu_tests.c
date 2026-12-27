@@ -879,22 +879,49 @@ static void pl_shader_tests(pl_gpu gpu)
         args.dst.hdr.max_luma = white;
         args.dst.hdr.min_luma = PL_COLOR_HDR_BLACK;
         args.dst.transfer = PL_COLOR_TRC_LINEAR;
-        sh = pl_dispatch_begin(dp);
-        REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
-            .body = "color = vec4(vec3(gl_FragCoord.x < 1.0 ? 0.0 : "
-                    "gl_FragCoord.x < 2.0 ? 932.0 / 203.0 : 3831.21 / 203.0), 1.0);",
-            .input = PL_SHADER_SIG_NONE,
-            .output = PL_SHADER_SIG_COLOR,
-        }));
-        pl_shader_color_map_cb1_expert(sh, NULL, &args, NULL, 0);
-        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
-        float pixels[FBO_H][FBO_W][4];
-        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = pixels)));
-        for (int c = 0; c < 3; c++) {
-            REQUIRE(pixels[0][0][c] == black / PL_COLOR_SDR_WHITE);
-            REQUIRE(pixels[0][1][c] > pixels[0][0][c]);
-            REQUIRE(pixels[0][1][c] < pixels[0][2][c]);
-            REQUIRE(pixels[0][2][c] == white / PL_COLOR_SDR_WHITE);
+        for (int clip = 0; clip <= 1; clip++) {
+            if (clip) {
+                tone.function = &pl_tone_map_clip;
+                tone.input_max = tone.output_max;
+                args.cb1_cm4.max_pq = 3000;
+                args.dst.hdr.min_luma = black;
+            }
+            float untrimmed = 0;
+            const float bias[] = {0, 1.0f / 4096, -0.25f, 0.25f, 0};
+            for (size_t i = 0; i < PL_ARRAY_SIZE(bias); i++) {
+                sh = pl_dispatch_begin(dp);
+                REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+                    .body = "color = vec4(vec3(gl_FragCoord.x < 1.0 ? 0.0 : "
+                            "gl_FragCoord.x < 2.0 ? 932.0 / 203.0 : "
+                            "gl_FragCoord.x < 3.0 ? 3831.21 / 203.0 : "
+                            "gl_FragCoord.x < 4.0 ? 12.0 / 203.0 : 880.0 / 203.0), 1.0);",
+                    .input = PL_SHADER_SIG_NONE,
+                    .output = PL_SHADER_SIG_COLOR,
+                }));
+                pl_shader_color_map_cb1_expert_mid_contrast(sh, NULL, &args, NULL, 0, bias[i]);
+                REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+                float pixels[FBO_H][FBO_W][4];
+                REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = pixels)));
+                for (int c = 0; c < 3; c++) {
+                    REQUIRE(pixels[0][0][c] == black / PL_COLOR_SDR_WHITE);
+                    REQUIRE(pixels[0][1][c] > pixels[0][0][c]);
+                    if (clip)
+                        REQUIRE(pixels[0][1][c] == pixels[0][2][c]);
+                    else
+                        REQUIRE(pixels[0][1][c] < pixels[0][2][c]);
+                    REQUIRE(pixels[0][2][c] == white / PL_COLOR_SDR_WHITE);
+                    // Above scene white but below the display limit in Clip.
+                    REQUIRE(pixels[0][4][c] < pixels[0][2][c]);
+                }
+                // Mid changes the interior of both curves, never their bounds.
+                const float interior = pixels[0][3][0];
+                if (!i)
+                    untrimmed = interior;
+                else if (fabsf(bias[i]) == 0.25f)
+                    REQUIRE((untrimmed - interior) * bias[i] > 0);
+                else if (!bias[i])
+                    REQUIRE(interior == untrimmed);
+            }
         }
         pl_shader_obj_destroy(&state);
     }

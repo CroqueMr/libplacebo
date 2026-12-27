@@ -3265,15 +3265,15 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         SH_FAIL(sh, "Invalid CB1 CM4 scene interval or contrast");
         return;
     }
-    bool shaped = mid_bias != 0;
+    bool has_sop = false;
     for (int i = 0; i < 3; i++) {
         if (!isfinite(args->cb1_tone_shape[i]) || fabsf(args->cb1_tone_shape[i]) > 1) {
             SH_FAIL(sh, "Invalid explicit CB1 Expert curve control");
             return;
         }
-        shaped |= args->cb1_tone_shape[i] != 0;
+        has_sop |= args->cb1_tone_shape[i] != 0;
     }
-    if (shaped && !explicit_tone) {
+    if ((mid_bias || has_sop) && !explicit_tone) {
         SH_FAIL(sh, "CB1 Expert curve controls require an explicit curve");
         return;
     }
@@ -3741,19 +3741,29 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
     ident_t rgb2lms_i = SH_MAT3(rgb2lms);
     const bool preserve_gray = explicit_tone ||
         ((creative || mapping || correction) && SH_PARAMS(sh).cb1_stable_pq);
-    // A neutral maps to the same linear light across D65 gamuts. For an
-    // unshaped identity, preserve it across the RGB -> IPT -> RGB trip.
-    const bool plain_tone = explicit_tone &&
-        !shaped && !correction && !mapping && !compression && !creative &&
+    // CM4 Mid Contrast vanishes at both limits of a contained scene.
+    // Only the untrimmed identity may bypass the LUT in the interior.
+    const bool fixed_bounds = explicit_tone && !has_sop &&
+        (!mid_bias || (args->cb1_cm4.active && args->cb1_cm4.max_pq / 4095.0f <= tone.input_max)) &&
+        !mapping && !compression && !creative &&
         !cb1_neutral_cm29 && !(args->feature_map && params->contrast_recovery) &&
         tone.input_min == tone.output_min;
-    const bool plain_clip = plain_tone && tone.function == &pl_tone_map_clip &&
+    const bool bounded_clip = fixed_bounds && tone.function == &pl_tone_map_clip &&
         tone.input_max == tone.output_max;
-    const bool plain_st = plain_tone && tone.function == &pl_tone_map_st2094_10 &&
+    const bool bounded_st = fixed_bounds && tone.function == &pl_tone_map_st2094_10 &&
         tone.input_max > tone.output_max;
+    const bool plain_clip = bounded_clip && !correction && !mid_bias;
+    const bool keep_peak = (bounded_clip || bounded_st) && !correction;
+    // The composed LUT clamps its first point to at least display black.
+    // Respect a profile that deliberately lifts black or lowers white.
+    const bool keep_floor = (bounded_clip || bounded_st) && tone.output_min > 0 &&
+        (!correction || (args->cb1_tone_black_nits > 0 &&
+                         correction->output[0] <= args->cb1_tone_black_nits &&
+                         pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
+                                        args->cb1_tone_black_nits) == tone.output_min));
     if (preserve_gray)
         GLSL("bool cb1_gray = color.r == color.g && color.g == color.b;\n");
-    if (plain_clip || plain_st)
+    if (keep_peak || keep_floor)
         GLSL("float cb1_linear_gray = color.r;\n");
     if (SH_PARAMS(sh).cb1_stable_pq) {
         GLSL("vec3 lms = "$" * color.rgb;\n", rgb2lms_i);
@@ -4118,21 +4128,23 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         GLSL("if (cb1_gray) color.rgb = vec3(clamp(cb1_linear_gray, "$", "$"));\n",
              SH_FLOAT_DYN(cb1_clip_bound(tone.input_min, args->dst.hdr.min_luma)),
              SH_FLOAT_DYN(cb1_clip_bound(tone.input_max, args->dst.hdr.max_luma)));
-    } else if (plain_st) {
-        // The unshaped rational maps its two limits exactly. Avoid a PQ
-        // round trip there, using the source peak for the upper test.
-        const float hi = cb1_clip_bound(tone.output_max, args->dst.hdr.max_luma);
-        const float src_hi = cm4_linear(tone.input_max) * 10000.0 / PL_COLOR_SDR_WHITE;
-        GLSL("if (cb1_gray) {                      \n"
-             "    float hi = "$";                  \n"
-             "    float y = min(lms.x, hi);         \n", SH_FLOAT_DYN(hi));
-        if (tone.output_min > 0) {
+    } else if (keep_peak || keep_floor) {
+        GLSL("if (cb1_gray) { float y = lms.x; \n");
+        if (keep_floor) {
             GLSL("    float lo = "$";                                \n"
                  "    y = cb1_linear_gray <= lo ? lo : max(y, lo);    \n",
                  SH_FLOAT_DYN(cb1_clip_bound(tone.output_min, args->cb1_tone_black_nits)));
         }
-        GLSL("    color.rgb = vec3(cb1_linear_gray >= "$" ? hi : y); \n"
-             "}                                                      \n", SH_FLOAT_DYN(src_hi));
+        if (keep_peak) {
+            // A compressed input at display white is still inside the curve.
+            const float hi = cb1_clip_bound(tone.output_max, args->dst.hdr.max_luma);
+            const float src_hi = bounded_clip ? hi :
+                cm4_linear(tone.input_max) * 10000.0 / PL_COLOR_SDR_WHITE;
+            GLSL("    float hi = "$";                                 \n"
+                 "    y = cb1_linear_gray >= "$" ? hi : min(y, hi);    \n",
+                 SH_FLOAT_DYN(hi), SH_FLOAT_DYN(src_hi));
+        }
+        GLSL("    color.rgb = vec3(y); }\n");
     } else if (preserve_gray) {
         GLSL("if (cb1_gray) color.rgb = lms;\n");
     }
