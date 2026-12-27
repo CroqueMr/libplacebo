@@ -875,6 +875,70 @@ static void pl_shader_tests(pl_gpu gpu)
             REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = rgb)));
             REQUIRE_FEQ(rgb[0][0][0], curve.output[3] / PL_COLOR_SDR_WHITE, 1e-5f);
         }
+
+        // Just above the ST 2094-10 image of the 0.3 nit knot, then
+        // inside flat one-nit segments. Reuse state at the same revision.
+        struct pl_tone_map_params oled = tone;
+        oled.output_min = 0;
+        const struct {
+            const char *body;
+            struct pl_cb1_luminance_curve curve;
+            float expected;
+        } probes[] = {
+            // Double-precision ST 2094-10 maps 0.3 and 0.6 nits to
+            // 0.19545469 and 0.39084471. Allow for float PQ conversions.
+            {"color = vec4(vec3(0.19601081 / 203.0), 1.0);",
+             {.count = 4, .source = {0, .3f, .6f, 10000}, .output = {0, 0, .6f, 1000}},
+             .00170772f},
+            {"color = vec4(vec3(0.00005257224 / 203.0), 1.0);",
+             {.count = 4, .source = {0, .00002f, 1, 10000}, .output = {0, 1, 1, 1000}}, 1},
+            {"color = vec4(vec3(7.0 / 203.0), 1.0);",
+             {.count = 16,
+              .source = {0, .002f, .004f, .008f, .016f, .032f, .064f, .128f, .256f,
+                         .512f, 1, 2, 4, 8, 16, 10000},
+              .output = {0, .01f, .02f, .03f, .04f, .05f, .06f, .07f, .1f,
+                         .2f, .3f, .4f, .5f, 1, 1, 1000}}, 1},
+        };
+        for (size_t i = 0; i < PL_ARRAY_SIZE(probes); i++) {
+            sh = pl_dispatch_begin(dp);
+            REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+                .body = probes[i].body,
+                .input = PL_SHADER_SIG_NONE,
+                .output = PL_SHADER_SIG_COLOR,
+            }));
+            REQUIRE(pl_shader_cb1_display_curve_at_cap(sh, &state, &probes[i].curve, &oled,
+                pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020), 1000.0f / PL_COLOR_SDR_WHITE));
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+            float rgb[FBO_H][FBO_W][4];
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = rgb)));
+            for (int c = 0; c < 3; c++)
+                REQUIRE(fabsf(rgb[0][0][c] * PL_COLOR_SDR_WHITE - probes[i].expected) < .00005f);
+        }
+
+        // A shared shader state must also refresh the uncapped LUT when
+        // switching back from the capped path without a revision change.
+        for (int i = 0; i < 3; i++) {
+            struct pl_cb1_luminance_curve flat = probes[1].curve;
+            flat.output[1] = flat.output[2] = 1 + i;
+            sh = pl_dispatch_begin(dp);
+            REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+                .body = "color = vec4(vec3(0.125 / 203.0), 1.0);",
+                .input = PL_SHADER_SIG_NONE,
+                .output = PL_SHADER_SIG_COLOR,
+            }));
+            const struct pl_raw_primaries *bt2020 = pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020);
+            if (i == 1) {
+                REQUIRE(pl_shader_cb1_display_curve_at_cap(sh, &state, &flat, &oled, bt2020,
+                                                         1000.0f / PL_COLOR_SDR_WHITE));
+            } else {
+                REQUIRE(pl_shader_cb1_display_curve(sh, &state, &flat, &oled, bt2020));
+            }
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+            float rgb[FBO_H][FBO_W][4];
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = rgb)));
+            for (int c = 0; c < 3; c++)
+                REQUIRE(fabsf(rgb[0][0][c] * PL_COLOR_SDR_WHITE - flat.output[1]) < .001f);
+        }
         pl_shader_obj_destroy(&state);
     }
 
