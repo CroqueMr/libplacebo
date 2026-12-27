@@ -40,6 +40,41 @@ static void test_cm4_peak_order(void)
     }
 }
 
+static void test_cm4_display_peak_order(void)
+{
+    struct pl_tone_map_params p = {
+        .function = &pl_tone_map_st2094_10,
+        .constants = {PL_TONE_MAP_CONSTANTS},
+        .input_scaling = PL_HDR_PQ, .output_scaling = PL_HDR_PQ,
+        .input_avg_present = true, .cb1_cm4_pivot = true, .lut_size = 1024,
+    };
+    const int maxima[] = {3645, 3849, 4032, 4095};
+    const int means[] = {354, 1600, 2290};
+    const float floors[] = {0, 0.0001f, 0.1f, 0.5f, 1.029f};
+    const float targets[] = {50, 51, 51.2f, 51.3f, 52, 56, 60, 64, 70, 80, 100, 150};
+    const float probe = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 3);
+    for (int i = 0; i < PL_ARRAY_SIZE(floors); i++) {
+        p.input_min = p.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, floors[i]);
+        for (int j = 0; j < PL_ARRAY_SIZE(maxima); j++) {
+            p.input_max = maxima[j] / 4095.0f;
+            float prev[PL_ARRAY_SIZE(means)] = {0};
+            for (int t = 0; t < PL_ARRAY_SIZE(targets); t++) {
+                p.output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, targets[t]);
+                for (int k = 0; k < PL_ARRAY_SIZE(means); k++) {
+                    p.input_avg = means[k] / 4095.0f;
+                    float v = pl_tone_map_sample(probe, &p);
+                    REQUIRE(v >= prev[k] && v >= p.output_min && v <= p.output_max);
+                    // The unbounded join for this scene is below 50 nits.
+                    // The first supported target keeps its own response.
+                    if (floors[i] == 0.5f && maxima[j] == 3849 && means[k] == 354 && !t)
+                        REQUIRE(fabsf(v - 0.184273f) < 2e-5f);
+                    prev[k] = v;
+                }
+            }
+        }
+    }
+}
+
 static void test_cm4_peak_cache(void)
 {
     const struct pl_tone_map_params p = {
@@ -169,6 +204,7 @@ int main()
 {
     test_cm4_sample();
     test_cm4_peak_order();
+    test_cm4_display_peak_order();
     test_cm4_peak_cache();
     test_cm4_scene_pivot();
     pl_log log = pl_test_logger();
