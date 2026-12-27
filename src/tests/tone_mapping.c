@@ -7,6 +7,67 @@
 
 //#define PRINT_LUTS
 
+static void test_cm4_peak_order(void)
+{
+    struct pl_tone_map_params p = {
+        .function = &pl_tone_map_st2094_10,
+        .constants = { PL_TONE_MAP_CONSTANTS },
+        .input_scaling = PL_HDR_PQ, .output_scaling = PL_HDR_PQ,
+        .input_avg_present = true, .cb1_cm4_pivot = true, .lut_size = 1024,
+    };
+    const int targets[] = {150, 50, 100, 200, 400, 600, 1000, 2600};
+    const int means[] = {2290, 2618, 2048, 1024, 0, 3079};
+    const float probe = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 100);
+    for (int i = 0; i < PL_ARRAY_SIZE(targets); i++) {
+        p.output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, targets[i]);
+        for (int j = 0; j < PL_ARRAY_SIZE(means); j++) {
+            p.input_avg = means[j] / 4095.0f;
+            for (int k = 0; k < 3; k++) {
+                p.input_min = p.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
+                                                          k == 0 ? 0 : k == 1 ? 0.005f : 1);
+                // Compare at fixed input light, not the same index in resized LUTs.
+                float prev = p.output_max;
+                for (int peak = 3079; peak <= 4095; peak += 8) {
+                    p.input_max = peak / 4095.0f;
+                    if (p.input_max <= p.output_max)
+                        continue;
+                    float v = pl_tone_map_sample(probe, &p);
+                    REQUIRE(v >= p.output_min && v <= prev);
+                    prev = v;
+                }
+            }
+        }
+    }
+}
+
+static void test_cm4_peak_cache(void)
+{
+    const struct pl_tone_map_params p = {
+        .function = &pl_tone_map_st2094_10,
+        .constants = { PL_TONE_MAP_CONSTANTS },
+        .input_scaling = PL_HDR_PQ, .output_scaling = PL_HDR_PQ,
+        .input_avg_present = true, .cb1_cm4_pivot = true, .lut_size = 1024,
+        .input_max = 1, .input_avg = 2290 / 4095.0f,
+        .output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 100),
+    };
+    const float probe = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 100);
+    const float base = pl_tone_map_sample(probe, &p);
+    // Alternate targets and knees. Returning to the original parameters
+    // must rebuild the same envelope as a cold calculation.
+    for (int i = 0; i < 5; i++) {
+        struct pl_tone_map_params other = p;
+        switch (i) {
+        case 0: other.input_min = other.output_min = 0.1f; break;
+        case 1: other.output_max = 0.6f; break;
+        case 2: other.constants.knee_adaptation = 1.0f; break;
+        case 3: other.input_max = 3849 / 4095.0f; break;
+        case 4: other.input_avg = 0.7f; break;
+        }
+        REQUIRE(pl_tone_map_sample(probe, &other) != base);
+        REQUIRE(pl_tone_map_sample(probe, &p) == base);
+    }
+}
+
 static void test_cm4_scene_pivot(void)
 {
     struct pl_tone_map_params p = {
@@ -107,6 +168,8 @@ static void test_cm4_sample(void)
 int main()
 {
     test_cm4_sample();
+    test_cm4_peak_order();
+    test_cm4_peak_cache();
     test_cm4_scene_pivot();
     pl_log log = pl_test_logger();
 
