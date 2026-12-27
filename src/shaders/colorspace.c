@@ -3743,13 +3743,17 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         ((creative || mapping || correction) && SH_PARAMS(sh).cb1_stable_pq);
     // A neutral maps to the same linear light across D65 gamuts. For an
     // unshaped identity, preserve it across the RGB -> IPT -> RGB trip.
-    const bool plain_clip = explicit_tone && tone.function == &pl_tone_map_clip &&
+    const bool plain_tone = explicit_tone &&
         !shaped && !correction && !mapping && !compression && !creative &&
         !cb1_neutral_cm29 && !(args->feature_map && params->contrast_recovery) &&
-        tone.input_min == tone.output_min && tone.input_max == tone.output_max;
+        tone.input_min == tone.output_min;
+    const bool plain_clip = plain_tone && tone.function == &pl_tone_map_clip &&
+        tone.input_max == tone.output_max;
+    const bool plain_st = plain_tone && tone.function == &pl_tone_map_st2094_10 &&
+        tone.input_max > tone.output_max;
     if (preserve_gray)
         GLSL("bool cb1_gray = color.r == color.g && color.g == color.b;\n");
-    if (plain_clip)
+    if (plain_clip || plain_st)
         GLSL("float cb1_linear_gray = color.r;\n");
     if (SH_PARAMS(sh).cb1_stable_pq) {
         GLSL("vec3 lms = "$" * color.rgb;\n", rgb2lms_i);
@@ -4114,6 +4118,21 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         GLSL("if (cb1_gray) color.rgb = vec3(clamp(cb1_linear_gray, "$", "$"));\n",
              SH_FLOAT_DYN(cb1_clip_bound(tone.input_min, args->dst.hdr.min_luma)),
              SH_FLOAT_DYN(cb1_clip_bound(tone.input_max, args->dst.hdr.max_luma)));
+    } else if (plain_st) {
+        // The unshaped rational maps its two limits exactly. Avoid a PQ
+        // round trip there, using the source peak for the upper test.
+        const float hi = cb1_clip_bound(tone.output_max, args->dst.hdr.max_luma);
+        const float src_hi = cm4_linear(tone.input_max) * 10000.0 / PL_COLOR_SDR_WHITE;
+        GLSL("if (cb1_gray) {                      \n"
+             "    float hi = "$";                  \n"
+             "    float y = min(lms.x, hi);         \n", SH_FLOAT_DYN(hi));
+        if (tone.output_min > 0) {
+            GLSL("    float lo = "$";                                \n"
+                 "    y = cb1_linear_gray <= lo ? lo : max(y, lo);    \n",
+                 SH_FLOAT_DYN(cb1_clip_bound(tone.output_min, args->cb1_tone_black_nits)));
+        }
+        GLSL("    color.rgb = vec3(cb1_linear_gray >= "$" ? hi : y); \n"
+             "}                                                      \n", SH_FLOAT_DYN(src_hi));
     } else if (preserve_gray) {
         GLSL("if (cb1_gray) color.rgb = lms;\n");
     }

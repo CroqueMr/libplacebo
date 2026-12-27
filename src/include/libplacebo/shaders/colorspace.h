@@ -519,9 +519,12 @@ struct pl_color_map_args {
     float cb1_tone_shape[3];
     // Interpret the signed coefficients as CM4 SOP deltas in normalized PQ.
     struct pl_cb1_cm4 cb1_cm4;
+    // Optional physical black matching the explicit curve's output_min.
+    // Independent of the gamut LUT's signal black.
+    float cb1_tone_black_nits;
 };
 
-#define PL_CB1_EXPERT_TONE_ABI ((6u << 16) | (unsigned)sizeof(struct pl_color_map_args))
+#define PL_CB1_EXPERT_TONE_ABI ((7u << 16) | (unsigned)sizeof(struct pl_color_map_args))
 PL_API unsigned pl_cb1_expert_tone_abi(void);
 
 #define pl_color_map_args(...) (&(struct pl_color_map_args) { __VA_ARGS__ })

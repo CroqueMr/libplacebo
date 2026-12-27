@@ -468,12 +468,6 @@ const struct pl_tone_map_function pl_tone_map_st2094_40 = {
 
 // Single-precision PQ round trips can reverse adjacent mean codes. These
 // conversions only run when evaluating the CM4 curve, never per GPU pixel.
-static double cm4_linear(double pq)
-{
-    const double v = pow(pq, 1.0 / PQ_M2);
-    return pow(fmax(0, v - PQ_C1) / (PQ_C2 - PQ_C3 * v), 1.0 / PQ_M1);
-}
-
 static double cm4_pq(double linear)
 {
     const double v = pow(linear, PQ_M1);
