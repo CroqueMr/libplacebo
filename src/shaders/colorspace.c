@@ -53,9 +53,9 @@ static void cb1_pq_oetf(pl_shader sh, const char *signal)
          "}\n", signal, signal);
 }
 
-static void cb1_colour_dense_eotf(pl_shader sh)
+static void cb1_colour_dense_eotf(pl_shader sh, bool stable)
 {
-    if (SH_PARAMS(sh).cb1_stable_pq) {
+    if (stable) {
         cb1_pq_eotf(sh,"color.rgb");
     } else {
         GLSL("color.rgb = pow(max(color.rgb, 0.0), vec3(1.0/%f));   \n"
@@ -753,7 +753,11 @@ void pl_shader_decode_color_ex(pl_shader sh,
         if (!repr->dovi->cb1_normalized)
             GLSL("color.rgb = clamp(color.rgb, 0.0, 1.0); \n");
         bool coarse_decode=cb1_colour_lookup(sh,args->cb1_processing,false);
-        cb1_colour_dense_eotf(sh);
+        // A matched RPU matrix leaves the original PQ codes intact. Avoid
+        // losing their low bits in the near-unity root before linear RGB.
+        const bool stable_decode = SH_PARAMS(sh).cb1_stable_pq ||
+            (args->cb1_dovi_linear && repr->dovi->cb1_canonical_rgb);
+        cb1_colour_dense_eotf(sh, stable_decode);
         if (coarse_decode) GLSL("}\n");
         // LMS matrix
         GLSL("color.rgb = "$" * color.rgb; \n", mat);
@@ -761,7 +765,7 @@ void pl_shader_decode_color_ex(pl_shader sh,
             /* Cancellation before PQ encoding amplifies small linear errors. */
             GLSL("if(cb1_decode_coarse && any(lessThan(color.rgb,vec3(0.001)))) {\n"
                  "color.rgb=cb1_pq_source;\n");
-            cb1_colour_dense_eotf(sh);
+            cb1_colour_dense_eotf(sh, stable_decode);
             GLSL("color.rgb = "$" * color.rgb;\n}\n",mat);
         }
         if (args->cb1_dovi_linear) {
@@ -2462,6 +2466,16 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
     }
 }
 
+// A PQ round trip in float can push the displayed black or white across
+// a transport half-step. Use the original nits only for a matching bound.
+static float cb1_clip_bound(float pq, float nits)
+{
+    if (nits > 0 && nits <= 10000 && pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nits) == pq)
+        return nits / PL_COLOR_SDR_WHITE;
+
+    return pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NORM, pq);
+}
+
 static bool valid_expert_tone(const struct pl_tone_map_params *p)
 {
     return !(p->input_scaling != PL_HDR_PQ || p->output_scaling != PL_HDR_PQ ||
@@ -3727,8 +3741,16 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
     ident_t rgb2lms_i = SH_MAT3(rgb2lms);
     const bool preserve_gray = explicit_tone ||
         ((creative || mapping || correction) && SH_PARAMS(sh).cb1_stable_pq);
+    // A neutral maps to the same linear light across D65 gamuts. For an
+    // unshaped identity, preserve it across the RGB -> IPT -> RGB trip.
+    const bool plain_clip = explicit_tone && tone.function == &pl_tone_map_clip &&
+        !shaped && !correction && !mapping && !compression && !creative &&
+        !cb1_neutral_cm29 && !(args->feature_map && params->contrast_recovery) &&
+        tone.input_min == tone.output_min && tone.input_max == tone.output_max;
     if (preserve_gray)
         GLSL("bool cb1_gray = color.r == color.g && color.g == color.b;\n");
+    if (plain_clip)
+        GLSL("float cb1_linear_gray = color.r;\n");
     if (SH_PARAMS(sh).cb1_stable_pq) {
         GLSL("vec3 lms = "$" * color.rgb;\n", rgb2lms_i);
         if (preserve_gray)
@@ -3759,7 +3781,10 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                      pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.input_max),
                      pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.output_max));
 
-        if (fun == &pl_tone_map_clip && can_fast) {
+        // An identity ramp sampled through a texture can move a neutral
+        // FEL code across a half-step. Preserve the explicit bounds and
+        // leave all authored curves on the LUT path.
+        if (fun == &pl_tone_map_clip && (can_fast || plain_clip)) {
 
             GLSL("#define tone_map(x) clamp((x), "$", "$") \n",
                  SH_FLOAT(tone.input_min),
@@ -4085,8 +4110,13 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
          SH_MAT3(lms2rgb));
     }
 
-    if (preserve_gray)
+    if (plain_clip) {
+        GLSL("if (cb1_gray) color.rgb = vec3(clamp(cb1_linear_gray, "$", "$"));\n",
+             SH_FLOAT_DYN(cb1_clip_bound(tone.input_min, args->dst.hdr.min_luma)),
+             SH_FLOAT_DYN(cb1_clip_bound(tone.input_max, args->dst.hdr.max_luma)));
+    } else if (preserve_gray) {
         GLSL("if (cb1_gray) color.rgb = lms;\n");
+    }
     if (cb1_direct_rgb_output && need_tone_map)
         GLSL("}\n");
 

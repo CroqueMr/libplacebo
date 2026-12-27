@@ -532,6 +532,43 @@ static double cm4_scene_log_slope(const struct pl_tone_map_params *p, struct cm4
     return mid - slope * (t - d) + (high - mid + slope * (h - d)) * blend;
 }
 
+struct cm4_anchors {
+    struct cm4_knees target, join;
+};
+
+static struct cm4_anchors cm4_anchors(const struct pl_tone_map_params *p,
+                                      double black, double src, double dst,
+                                      float min_target)
+{
+    struct cm4_anchors a = {.target = cm4_knees(p, black, src, dst)};
+    const struct pl_tone_map_constants *c = &p->constants;
+    const float d = c->knee_default, h = c->knee_maximum;
+    if (!black || p->output_max <= min_target || h <= d)
+        return a;
+
+    // At this target the adapted default knee leaves its upper bound:
+    // d * ((1 - adaptation) * source + adaptation * target) = h * target,
+    // with both spans measured from display black in PQ.
+    const float ratio = d * (1 - c->knee_adaptation) / (h - d * c->knee_adaptation);
+    const float join = fmaxf(min_target, PL_MIX(p->input_min, p->input_max, ratio));
+    if (join < p->output_max) {
+        struct pl_tone_map_params ref = *p;
+        ref.output_max = join;
+        a.join = cm4_knees(&ref, black, src, cm4_linear(join));
+    }
+    return a;
+}
+
+static double cm4_log_gain(const struct pl_tone_map_params *p, struct cm4_anchors a)
+{
+    // At raised black the tangent can fall just beyond the knee transition.
+    // Compare physical gains before taking the envelope over source peaks.
+    double gain = cm4_scene_log_slope(p, a.target) - a.target.limit;
+    if (a.join.limit > 0)
+        gain = fmax(gain, cm4_scene_log_slope(p, a.join) - a.join.limit);
+    return gain;
+}
+
 static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
                               double src, double dst)
 {
@@ -554,7 +591,7 @@ static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
     static struct {
         float black, dst;
         struct pl_tone_map_constants constants;
-        struct cm4_knees knots[4096];
+        struct cm4_anchors knots[4096];
     } table;
     const bool owner = !atomic_flag_test_and_set_explicit(&busy, memory_order_acquire);
     if (owner && (table.black != p->input_min || table.dst != p->output_max ||
@@ -565,12 +602,15 @@ static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
         memset(table.knots, 0, sizeof(table.knots));
     }
 
-    const struct cm4_knees current = cm4_knees(p, black, src, dst);
-    const double slope = cm4_scene_log_slope(p, current);
+    // CB1 player-led targets start at 50 nits. Do not let an unreachable
+    // display influence the response at the first supported peak.
+    const float min_target = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 50);
+    const struct cm4_anchors current = cm4_anchors(p, black, src, dst, min_target);
+    const double slope = cm4_scene_log_slope(p, current.target);
     // At fixed mean a higher source peak must not lift the midtones.
     // The rational's black tangent is a * (dst-black) / (src-black).
     // Keep its lower envelope over the independently authored PQ12 peaks.
-    double gain = slope - current.limit;
+    double gain = cm4_log_gain(p, current);
     struct pl_tone_map_params ref = *p;
     for (int i = (int) fmin(4095, p->input_max * 4095); i > 0; i--) {
         ref.input_max = i / 4095.0f;
@@ -578,17 +618,17 @@ static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
             continue;
         if (ref.input_max <= p->output_max)
             break;
-        struct cm4_knees k;
-        if (owner && table.knots[i].limit > 0) {
+        struct cm4_anchors k;
+        if (owner && table.knots[i].target.limit > 0) {
             k = table.knots[i];
         } else {
-            k = cm4_knees(&ref, black, cm4_linear(ref.input_max), dst);
+            k = cm4_anchors(&ref, black, cm4_linear(ref.input_max), dst, min_target);
             if (owner)
                 table.knots[i] = k;
         }
-        if (-k.limit >= gain) // a >= 1 for every remaining candidate
+        if (-k.target.limit >= gain) // a >= 1 for every remaining candidate
             break;
-        gain = fmin(gain, cm4_scene_log_slope(&ref, k) - k.limit);
+        gain = fmin(gain, cm4_log_gain(&ref, k));
     }
     if (owner)
         atomic_flag_clear_explicit(&busy, memory_order_release);
@@ -598,7 +638,7 @@ static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
     last.dst = p->output_max;
     last.avg = p->input_avg;
     last.constants = p->constants;
-    last.a = exp(gain == slope - current.limit ? slope : gain + current.limit);
+    last.a = exp(gain == slope - current.target.limit ? slope : gain + current.target.limit);
     return last.a;
 }
 
