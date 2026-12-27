@@ -805,6 +805,79 @@ static void pl_shader_tests(pl_gpu gpu)
         REQUIRE_FEQ(pq[0][0][2], 0.0f, 1e-6f);
     }
 
+#ifdef PL_HAVE_DOVI
+    // A legal input can overshoot PQ after the YCC matrix. Bound only
+    // signal-domain components, not intermediate working light.
+    pl_dispatch_mark_cb1_stable_pq(dp, true);
+    for (int signal = 0; signal <= 1; signal++) {
+        struct pl_dovi_metadata dovi = {
+            .nonlinear = {{{2, 0, 0}, {0, 1, 0}, {0, 0, 1}}},
+            .cb1_normalized = true,
+            .cb1_canonical_rgb = true,
+            .cb1_signal_pq = signal,
+        };
+        struct pl_color_repr repr = {
+            .sys = PL_COLOR_SYSTEM_DOLBYVISION,
+            .levels = PL_COLOR_LEVELS_FULL,
+            .bits = {.sample_depth = 12, .color_depth = 12},
+            .dovi = &dovi,
+        };
+        sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+            .body = "color = vec4(0.55, 0.5, 0.0, 1.0);",
+            .input = PL_SHADER_SIG_NONE,
+            .output = PL_SHADER_SIG_COLOR,
+        }));
+        pl_shader_decode_color_ex(sh, pl_color_decode_args(
+            .repr = &repr, .cb1_dovi_linear = true,
+        ));
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+        float pq[FBO_H][FBO_W][4];
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = pq)));
+        REQUIRE_FEQ(pq[0][0][0], (signal ? 10000.0f : 26556.26f) / PL_COLOR_SDR_WHITE, 0.0002f);
+        REQUIRE_FEQ(pq[0][0][1], 92.24571f / PL_COLOR_SDR_WHITE, 0.0001f);
+        REQUIRE_FEQ(pq[0][0][2], 0, 1e-6f);
+    }
+    pl_dispatch_mark_cb1_stable_pq(dp, false);
+#endif
+
+    // These knots span two cells on the declared [black, white] grid
+    // but less than two on a zero-based PQ grid. Reuse state across edits.
+    {
+        pl_shader_obj state = NULL;
+        const struct pl_tone_map_params tone = {
+            .function = &pl_tone_map_clip,
+            .constants = {PL_TONE_MAP_CONSTANTS},
+            .input_scaling = PL_HDR_PQ,
+            .output_scaling = PL_HDR_PQ,
+            .output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 0.5f),
+            .output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 1000),
+            .lut_size = 4096,
+        };
+        struct pl_cb1_luminance_curve curve = {
+            .count = 4,
+            .source = {0, 4000, 4052, 10000},
+            .output = {0.5f, 850, 855, 1000},
+        };
+        for (int i = 0; i < 2; i++) {
+            curve.output[3] = i ? 900 : 1000;
+            curve.revision++;
+            sh = pl_dispatch_begin(dp);
+            REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+                .body = "color = vec4(vec3(1000.0 / 203.0), 1.0);",
+                .input = PL_SHADER_SIG_NONE,
+                .output = PL_SHADER_SIG_COLOR,
+            }));
+            REQUIRE(pl_shader_cb1_display_curve_at_cap(sh, &state, &curve, &tone,
+                pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020), 1000.0f / PL_COLOR_SDR_WHITE));
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+            float rgb[FBO_H][FBO_W][4];
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = rgb)));
+            REQUIRE_FEQ(rgb[0][0][0], curve.output[3] / PL_COLOR_SDR_WHITE, 1e-5f);
+        }
+        pl_shader_obj_destroy(&state);
+    }
+
     // A neutral scalar curve still bounds the IPT intensity. Crossing the
     // display peak by one PQ code must not change bright saturated pixels
     // abruptly, even when the authored analysis underestimates them.
