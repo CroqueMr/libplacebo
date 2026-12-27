@@ -496,21 +496,32 @@ static double cm4_log_slope(const struct pl_tone_map_params *p, double black,
     return log((y - black) * (src - x) / ((x - black) * (dst - y)));
 }
 
-static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
-                              double src, double dst)
+struct cm4_knees {
+    double limit, mid, high;
+};
+
+static struct cm4_knees cm4_knees(const struct pl_tone_map_params *p,
+                                  double black, double src, double dst)
 {
     const struct pl_tone_map_constants *k = &p->constants;
-    const double limit = log((src - black) / (dst - black));
-    // The scene statistic lives in source PQ, independent of display black.
-    const double t = PL_CLAMP((double) p->input_avg / p->input_max, 0, 1);
-    const double d = k->knee_default, h = k->knee_maximum;
     // The automatic low and default knees can be in reverse order. Pool
     // them in log space and keep the high knee as the shoulder anchor.
-    const double mid = (cm4_log_slope(p, black, src, dst, k->knee_minimum) +
-                        cm4_log_slope(p, black, src, dst, d)) / 2;
-    const double high = cm4_log_slope(p, black, src, dst, h);
+    return (struct cm4_knees) {
+        .limit = log((src - black) / (dst - black)),
+        .mid = (cm4_log_slope(p, black, src, dst, k->knee_minimum) +
+                cm4_log_slope(p, black, src, dst, k->knee_default)) / 2,
+        .high = cm4_log_slope(p, black, src, dst, k->knee_maximum),
+    };
+}
+
+static double cm4_scene_log_slope(const struct pl_tone_map_params *p, struct cm4_knees k)
+{
+    // The scene statistic lives in source PQ, independent of display black.
+    const double t = PL_CLAMP((double) p->input_avg / p->input_max, 0, 1);
+    const double d = p->constants.knee_default, h = p->constants.knee_maximum;
+    const double limit = k.limit, mid = k.mid, high = k.high;
     if (!(limit > mid && mid > high && high > 0 && h > d))
-        return exp((1 - t) * limit);
+        return (1 - t) * limit;
 
     // Keep a strictly descending tangent even outside the knee window.
     // The blend has zero slope at both joins and zero curvature at onset.
@@ -518,7 +529,77 @@ static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
     const double slope = fmin(limit - mid, fmin(high, mid - high));
     const double z = PL_CLAMP((t - d) / (h - d), 0, 1);
     const double blend = z * z * z * (4 - 3 * z);
-    return exp(mid - slope * (t - d) + (high - mid + slope * (h - d)) * blend);
+    return mid - slope * (t - d) + (high - mid + slope * (h - d)) * blend;
+}
+
+static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
+                              double src, double dst)
+{
+    // The saturation probe and LUT request the same curve. Cache only its
+    // scalar coefficient, keyed by every input used in the knee calculation.
+    static _Thread_local struct {
+        float black, src, dst, avg;
+        struct pl_tone_map_constants constants;
+        double a;
+    } last;
+    if (last.a && last.black == p->input_min && last.src == p->input_max &&
+        last.dst == p->output_max && last.avg == p->input_avg &&
+        constants_equal(&last.constants, &p->constants))
+        return last.a;
+
+    // These knots depend on the target, not the changing scene mean. Share
+    // one PQ12 table. Concurrent renderers can calculate directly without
+    // waiting or reading another display's data.
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    static struct {
+        float black, dst;
+        struct pl_tone_map_constants constants;
+        struct cm4_knees knots[4096];
+    } table;
+    const bool owner = !atomic_flag_test_and_set_explicit(&busy, memory_order_acquire);
+    if (owner && (table.black != p->input_min || table.dst != p->output_max ||
+                  !constants_equal(&table.constants, &p->constants))) {
+        table.black = p->input_min;
+        table.dst = p->output_max;
+        table.constants = p->constants;
+        memset(table.knots, 0, sizeof(table.knots));
+    }
+
+    const struct cm4_knees current = cm4_knees(p, black, src, dst);
+    const double slope = cm4_scene_log_slope(p, current);
+    // At fixed mean a higher source peak must not lift the midtones.
+    // The rational's black tangent is a * (dst-black) / (src-black).
+    // Keep its lower envelope over the independently authored PQ12 peaks.
+    double gain = slope - current.limit;
+    struct pl_tone_map_params ref = *p;
+    for (int i = (int) fmin(4095, p->input_max * 4095); i > 0; i--) {
+        ref.input_max = i / 4095.0f;
+        if (ref.input_max >= p->input_max)
+            continue;
+        if (ref.input_max <= p->output_max)
+            break;
+        struct cm4_knees k;
+        if (owner && table.knots[i].limit > 0) {
+            k = table.knots[i];
+        } else {
+            k = cm4_knees(&ref, black, cm4_linear(ref.input_max), dst);
+            if (owner)
+                table.knots[i] = k;
+        }
+        if (-k.limit >= gain) // a >= 1 for every remaining candidate
+            break;
+        gain = fmin(gain, cm4_scene_log_slope(&ref, k) - k.limit);
+    }
+    if (owner)
+        atomic_flag_clear_explicit(&busy, memory_order_release);
+
+    last.black = p->input_min;
+    last.src = p->input_max;
+    last.dst = p->output_max;
+    last.avg = p->input_avg;
+    last.constants = p->constants;
+    last.a = exp(gain == slope - current.limit ? slope : gain + current.limit);
+    return last.a;
 }
 
 static void cm4_map(float *lut, const struct pl_tone_map_params *params)
