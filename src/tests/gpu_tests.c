@@ -914,6 +914,31 @@ static void pl_shader_tests(pl_gpu gpu)
             for (int c = 0; c < 3; c++)
                 REQUIRE(fabsf(rgb[0][0][c] * PL_COLOR_SDR_WHITE - probes[i].expected) < .00005f);
         }
+
+        // A shared shader state must also refresh the uncapped LUT when
+        // switching back from the capped path without a revision change.
+        for (int i = 0; i < 3; i++) {
+            struct pl_cb1_luminance_curve flat = probes[1].curve;
+            flat.output[1] = flat.output[2] = 1 + i;
+            sh = pl_dispatch_begin(dp);
+            REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+                .body = "color = vec4(vec3(0.125 / 203.0), 1.0);",
+                .input = PL_SHADER_SIG_NONE,
+                .output = PL_SHADER_SIG_COLOR,
+            }));
+            const struct pl_raw_primaries *bt2020 = pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020);
+            if (i == 1) {
+                REQUIRE(pl_shader_cb1_display_curve_at_cap(sh, &state, &flat, &oled, bt2020,
+                                                         1000.0f / PL_COLOR_SDR_WHITE));
+            } else {
+                REQUIRE(pl_shader_cb1_display_curve(sh, &state, &flat, &oled, bt2020));
+            }
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = fbo)));
+            float rgb[FBO_H][FBO_W][4];
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = fbo, .ptr = rgb)));
+            for (int c = 0; c < 3; c++)
+                REQUIRE(fabsf(rgb[0][0][c] * PL_COLOR_SDR_WHITE - flat.output[1]) < .001f);
+        }
         pl_shader_obj_destroy(&state);
     }
 
