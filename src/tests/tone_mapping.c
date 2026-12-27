@@ -3,6 +3,7 @@
 
 #include <libplacebo/gamut_mapping.h>
 #include <libplacebo/tone_mapping.h>
+#include <libplacebo/shaders/colorspace.h>
 
 //#define PRINT_LUTS
 
@@ -41,8 +42,62 @@ static void test_l3_mid(void)
     }
 }
 
+static void test_cm4_sample(void)
+{
+    struct pl_tone_map_params p = {
+        .constants = {PL_TONE_MAP_CONSTANTS},
+        .input_scaling = PL_HDR_PQ, .output_scaling = PL_HDR_PQ,
+        .input_avg = 2081 / 4095.0f, .input_avg_present = true,
+        .output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 600),
+    };
+    struct pl_color_map_args args = {
+        .cb1_tone_map = &p,
+        .cb1_cm4 = {.active = true, .has_scene_avg = true, .max_pq = 3696},
+    };
+    float lut[4096];
+    for (int k = 0; k < 4; k++) {
+        p.function = k & 1 ? &pl_tone_map_clip : &pl_tone_map_st2094_10;
+        p.lut_size = k & 1 ? 4096 : 1024;
+        p.input_min = p.output_min = k & 2 ? 0.02f : 0;
+        p.input_max = k & 1 ? p.output_max : 3696 / 4095.0f;
+        p.cb1_l3_mid = k & 1 ? 0 : -256;
+        pl_tone_map_generate(lut, &p);
+        for (int i = -1; i < 104; i++) {
+            double x = i / 102.;
+            double u = (x - p.input_min) / (p.input_max - p.input_min);
+            double pos = PL_CLAMP(u, 0, 1) * (p.lut_size - 1);
+            size_t lo = PL_MIN((size_t) pos, p.lut_size - 2);
+            double expected = PL_MIX(lut[lo], lut[lo+1], pos - lo);
+            REQUIRE(fabs(pl_cb1_cm4_tone_sample(&args, 0, 0, x) - expected) < 1e-7);
+        }
+    }
+
+    p.input_min = p.output_min = 0;
+    p.input_max = p.output_max = 1;
+    p.lut_size = 1025;
+    p.input_avg = 0.5;
+    args.cb1_cm4.max_pq = 4095;
+    args.cb1_tone_shape[0] = 0.0625;
+    pl_tone_map_generate(lut, &p);
+    REQUIRE(fabs(pl_cb1_cm4_tone_sample(&args, 0, 0, 0.75) - lut[768] * 1.0625) < 1e-7);
+    REQUIRE(fabs(pl_cb1_cm4_tone_sample(&args, 0, 0.25, 0.75) -
+                 (lut[768] + 0.015625) * 1.0625) < 1e-7);
+    args.cb1_tone_shape[0] = 0;
+    REQUIRE(isnan(pl_cb1_cm4_tone_sample(&args, 0.1, 0, 0.5)));
+    p.function = &pl_tone_map_st2094_10;
+    p.output_max = 0.7;
+    REQUIRE(pl_cb1_cm4_tone_sample(&args, 0.05, 0, 0.1) <
+            pl_cb1_cm4_tone_sample(&args, 0, 0, 0.1));
+    REQUIRE(pl_cb1_cm4_tone_sample(&args, 0.05, 0, 0.6) ==
+            pl_cb1_cm4_tone_sample(&args, 0, 0, 0.6));
+    REQUIRE(isnan(pl_cb1_cm4_tone_sample(&args, 0, 0, NAN)));
+    p.lut_size = 1;
+    REQUIRE(isnan(pl_cb1_cm4_tone_sample(&args, 0, 0, 0.5)));
+}
+
 int main()
 {
+    test_cm4_sample();
     test_l3_mid();
     pl_log log = pl_test_logger();
 
