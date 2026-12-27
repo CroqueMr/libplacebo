@@ -18,6 +18,7 @@
 #include <math.h>
 
 #include "common.h"
+#include "colorspace.h"
 #include <libplacebo/cb1_processing.h>
 
 #include <libplacebo/tone_mapping.h>
@@ -58,7 +59,7 @@ bool pl_tone_map_params_equal(const struct pl_tone_map_params *a,
            a->input_max == b->input_max &&
            a->input_avg == b->input_avg &&
            a->input_avg_present == b->input_avg_present &&
-           a->cb1_l3_mid == b->cb1_l3_mid &&
+           a->cb1_cm4_pivot == b->cb1_cm4_pivot &&
            a->output_min == b->output_min &&
            a->output_max == b->output_max &&
            constants_equal(&a->constants, &b->constants) &&
@@ -113,11 +114,22 @@ void pl_tone_map_params_infer(struct pl_tone_map_params *par)
     }
 }
 
+static const struct pl_tone_map_function cm4_st2094_10;
+
 // Infer params and rescale to function scaling
 static struct pl_tone_map_params fix_params(const struct pl_tone_map_params *params)
 {
     struct pl_tone_map_params fixed = *params;
     pl_tone_map_params_infer(&fixed);
+
+    // Keep authored scene statistics on their native PQ grid. The CM4
+    // evaluator performs the linear-light rational in double precision.
+    if (fixed.cb1_cm4_pivot && fixed.input_avg_present &&
+        fixed.function == &pl_tone_map_st2094_10 &&
+        fixed.input_scaling == PL_HDR_PQ && fixed.output_scaling == PL_HDR_PQ &&
+        fixed.input_min == fixed.output_min && fixed.input_max > fixed.output_max &&
+        fixed.output_max > fixed.output_min)
+        fixed.function = &cm4_st2094_10;
 
     const struct pl_tone_map_function *fun = fixed.function;
     fixed.input_scaling = fun->scaling;
@@ -454,6 +466,82 @@ const struct pl_tone_map_function pl_tone_map_st2094_40 = {
     .map = st2094_40,
 };
 
+// Single-precision PQ round trips can reverse adjacent mean codes. These
+// conversions only run when evaluating the CM4 curve, never per GPU pixel.
+static double cm4_linear(double pq)
+{
+    const double v = pow(pq, 1.0 / PQ_M2);
+    return pow(fmax(0, v - PQ_C1) / (PQ_C2 - PQ_C3 * v), 1.0 / PQ_M1);
+}
+
+static double cm4_pq(double linear)
+{
+    const double v = pow(linear, PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * v) / (1 + PQ_C3 * v), PQ_M2);
+}
+
+// For equal black levels the three-point ST 2094-10 rational reduces to
+// v = a*u / (1 + (a-1)*u) in normalized linear light. A knee (x,y)
+// determines a by the ratio of its output and input odds.
+static double cm4_log_slope(const struct pl_tone_map_params *p, double black,
+                            double src, double dst, float position)
+{
+    struct pl_tone_map_params ref = *p;
+    ref.input_avg = PL_MIX(p->input_min, p->input_max, position);
+    float kx, ky;
+    st2094_pick_knee(&kx, &ky, &ref);
+    const double x = cm4_linear(kx), y = cm4_linear(ky);
+    if (!(x > black && x < src && y > black && y < dst))
+        return NAN;
+    return log((y - black) * (src - x) / ((x - black) * (dst - y)));
+}
+
+static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
+                              double src, double dst)
+{
+    const struct pl_tone_map_constants *k = &p->constants;
+    const double limit = log((src - black) / (dst - black));
+    // The scene statistic lives in source PQ, independent of display black.
+    const double t = PL_CLAMP((double) p->input_avg / p->input_max, 0, 1);
+    const double d = k->knee_default, h = k->knee_maximum;
+    // The automatic low and default knees can be in reverse order. Pool
+    // them in log space and keep the high knee as the shoulder anchor.
+    const double mid = (cm4_log_slope(p, black, src, dst, k->knee_minimum) +
+                        cm4_log_slope(p, black, src, dst, d)) / 2;
+    const double high = cm4_log_slope(p, black, src, dst, h);
+    if (!(limit > mid && mid > high && high > 0 && h > d))
+        return exp((1 - t) * limit);
+
+    // Keep a strictly descending tangent even outside the knee window.
+    // The blend has zero slope at both joins and zero curvature at onset.
+    // Thus 0 <= log(a) <= limit and increasing the mean never lifts a pixel.
+    const double slope = fmin(limit - mid, fmin(high, mid - high));
+    const double z = PL_CLAMP((t - d) / (h - d), 0, 1);
+    const double blend = z * z * z * (4 - 3 * z);
+    return exp(mid - slope * (t - d) + (high - mid + slope * (h - d)) * blend);
+}
+
+static void cm4_map(float *lut, const struct pl_tone_map_params *params)
+{
+    const double black = cm4_linear(params->input_min);
+    const double src = cm4_linear(params->input_max);
+    const double dst = cm4_linear(params->output_max);
+    const double a = cm4_scene_slope(params, black, src, dst);
+    FOREACH_LUT(lut, x) {
+        if (x <= params->input_min || x >= params->input_max) {
+            x = x <= params->input_min ? params->output_min : params->output_max;
+        } else {
+            const double u = (cm4_linear(x) - black) / (src - black);
+            x = cm4_pq(black + (dst - black) * a * u / (1 + (a - 1) * u));
+        }
+    }
+}
+
+static const struct pl_tone_map_function cm4_st2094_10 = {
+    .scaling = PL_HDR_PQ,
+    .map = cm4_map,
+};
+
 static void st2094_10(float *lut, const struct pl_tone_map_params *params)
 {
     float src_knee, dst_knee;
@@ -465,21 +553,7 @@ static void st2094_10(float *lut, const struct pl_tone_map_params *params)
 
     const float y1 = params->output_min;
     const float y3 = params->output_max;
-    float y2 = dst_knee;
-
-    // Move only the destination knee. For the normalized ST 2094-10
-    // rational f(t) = a*t / (1 + (a-1)*t), a is the ratio of knee odds.
-    // Interpolate its log towards unit black slope (lift) or proportional
-    // scaling (darken). Both bounds converge as compression disappears.
-    if (params->cb1_l3_mid && params->input_avg_present && x1 == y1 && x3 > y3 &&
-        x1 < x2 && x2 < x3 && y1 < y2 && y2 < y3) {
-        const double odds = (double) (x2 - x1) / (x3 - x2);
-        const double a = (y2 - y1) / ((y3 - y2) * odds);
-        const double limit = params->cb1_l3_mid < 0 ? (x3 - x1) / (y3 - y1) : 1;
-        const double weight = fmin(1.0, fabs(params->cb1_l3_mid / 2048.0));
-        const double shifted = a * pow(limit / a, weight);
-        y2 = y1 + (y3 - y1) * (shifted * odds) / (1 + shifted * odds);
-    }
+    const float y2 = dst_knee;
 
     const pl_matrix3x3 cmat = {{
         { x2*x3*(y2 - y3), x1*x3*(y3 - y1), x1*x2*(y1 - y2) },
