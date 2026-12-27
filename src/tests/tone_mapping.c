@@ -7,7 +7,7 @@
 
 //#define PRINT_LUTS
 
-static void test_l3_mid(void)
+static void test_cm4_scene_pivot(void)
 {
     struct pl_tone_map_params p = {
         .function = &pl_tone_map_st2094_10,
@@ -21,16 +21,17 @@ static void test_l3_mid(void)
     for (int i = 0; i < PL_ARRAY_SIZE(targets); i++) {
         p.output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, targets[i]);
         p.input_min = p.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, i % 2 ? 0.005f : 0);
-        p.cb1_l3_mid = 0;
+        p.cb1_cm4_pivot = false;
         const struct pl_tone_map_params neutral = p;
+        p.cb1_cm4_pivot = true;
+        REQUIRE(!pl_tone_map_params_equal(&p, &neutral));
         float prev = 1;
-        for (int offset = -2048; offset < 2048; offset++) {
-            p.cb1_l3_mid = offset;
-            REQUIRE(pl_tone_map_params_equal(&p, &neutral) == !offset);
+        for (int mean = 0; mean <= 3849; mean++) {
+            p.input_avg = mean / 4095.0f;
             const float light = pl_tone_map_sample(probe, &p);
             REQUIRE(light < prev);
             prev = light;
-            if (offset % 512 && offset != 2047)
+            if (mean % 512 && mean != 3849)
                 continue;
             float lut[1024];
             pl_tone_map_generate(lut, &p);
@@ -39,6 +40,14 @@ static void test_l3_mid(void)
             for (int j = 1; j < PL_ARRAY_SIZE(lut); j++)
                 REQUIRE(isfinite(lut[j]) && lut[j] >= lut[j - 1]);
         }
+
+        // Without scene statistics the opt-in must have no effect.
+        p.input_avg_present = false;
+        p.input_avg = 0;
+        const float absent = pl_tone_map_sample(probe, &p);
+        p.cb1_cm4_pivot = false;
+        REQUIRE(absent == pl_tone_map_sample(probe, &p));
+        p.input_avg_present = true;
     }
 }
 
@@ -60,7 +69,7 @@ static void test_cm4_sample(void)
         p.lut_size = k & 1 ? 4096 : 1024;
         p.input_min = p.output_min = k & 2 ? 0.02f : 0;
         p.input_max = k & 1 ? p.output_max : 3696 / 4095.0f;
-        p.cb1_l3_mid = k & 1 ? 0 : -256;
+        p.cb1_cm4_pivot = !(k & 1);
         pl_tone_map_generate(lut, &p);
         for (int i = -1; i < 104; i++) {
             double x = i / 102.;
@@ -98,7 +107,7 @@ static void test_cm4_sample(void)
 int main()
 {
     test_cm4_sample();
-    test_l3_mid();
+    test_cm4_scene_pivot();
     pl_log log = pl_test_logger();
 
     // PQ unit tests
