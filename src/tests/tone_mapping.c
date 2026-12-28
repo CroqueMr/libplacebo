@@ -200,8 +200,53 @@ static void test_cm4_sample(void)
     REQUIRE(isnan(pl_cb1_cm4_tone_sample(&args, 0, 0, 0.5)));
 }
 
+static void test_display_curve_near_black(void)
+{
+    struct pl_tone_map_params tone = {
+        .function = &pl_tone_map_st2094_10,
+        .constants = {PL_TONE_MAP_CONSTANTS},
+        .input_scaling = PL_HDR_PQ, .output_scaling = PL_HDR_PQ,
+        .input_max = 1, .output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 1000),
+        .lut_size = PL_CB1_DISPLAY_LUT_ENTRIES,
+    };
+    float gain[PL_CB1_DISPLAY_LUT_ENTRIES];
+    struct pl_cb1_luminance_curve curve = {
+        .count = 3, .source = {0, .000014f, 10000}, .output = {0, 0, 1000},
+    };
+    // A black plateau must remain active even with a neutral white endpoint.
+    for (int i = 0; i < 2; i++) {
+        curve.output[2] = 999 + i;
+        REQUIRE(pl_cb1_display_curve_lut(gain, PL_ARRAY_SIZE(gain), &curve, &tone) ==
+                PL_CB1_DISPLAY_LUT_READY);
+        REQUIRE(gain[1] == 0);
+    }
+
+    const float pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, curve.source[1]);
+    curve.output[1] = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pl_tone_map_sample(pq, &tone));
+    REQUIRE(pl_cb1_display_curve_lut(gain, PL_ARRAY_SIZE(gain), &curve, &tone) ==
+            PL_CB1_DISPLAY_LUT_NEUTRAL);
+    curve.output[1] *= 0.5f;
+    REQUIRE(pl_cb1_display_curve_lut(gain, PL_ARRAY_SIZE(gain), &curve, &tone) ==
+            PL_CB1_DISPLAY_LUT_READY);
+
+    // At this knot two float PQ round trips lose more than 5e-5 relative
+    // accuracy in nits. Both the identity and a matching black are neutral.
+    const float knot = .172328576f;
+    curve.source[1] = curve.output[1] = knot;
+    curve.source[2] = 1000;
+    REQUIRE(pl_cb1_display_curve_lut(gain, PL_ARRAY_SIZE(gain), &curve, &tone) ==
+            PL_CB1_DISPLAY_LUT_NEUTRAL);
+    tone.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, knot);
+    curve = (struct pl_cb1_luminance_curve) {
+        .count = 2, .source = {0, 10000}, .output = {knot, 1000},
+    };
+    REQUIRE(pl_cb1_display_curve_lut(gain, PL_ARRAY_SIZE(gain), &curve, &tone) ==
+            PL_CB1_DISPLAY_LUT_NEUTRAL);
+}
+
 int main()
 {
+    test_display_curve_near_black();
     test_cm4_sample();
     test_cm4_peak_order();
     test_cm4_display_peak_order();
