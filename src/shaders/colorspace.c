@@ -2485,6 +2485,24 @@ static float cb1_clip_bound(float pq, float nits)
     return pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NORM, pq);
 }
 
+static bool cb1_scene_contained(const struct pl_color_map_args *args,
+                                const struct pl_tone_map_params *tone)
+{
+    if (!args->cb1_cm4.active)
+        return false;
+    const unsigned code = args->cb1_cm4.max_pq;
+    if (code / 4095.0f <= tone->input_max)
+        return true;
+
+    // At display white, float PQ may round below the authored 12-bit code.
+    // Only recover the physical bound for a matching display Clip domain.
+    const float peak = args->dst.hdr.max_luma;
+    return tone->function == &pl_tone_map_clip &&
+           tone->input_max == tone->output_max && peak > 0 &&
+           tone->output_max == pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, peak) &&
+           (float) (10000 * cm4_linear(code / 4095.0)) <= peak;
+}
+
 static bool valid_expert_tone(const struct pl_tone_map_params *p)
 {
     return !(p->input_scaling != PL_HDR_PQ || p->output_scaling != PL_HDR_PQ ||
@@ -3788,7 +3806,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
     // CM4 Mid Contrast vanishes at both limits of a contained scene.
     // Only the untrimmed identity may bypass the LUT in the interior.
     const bool fixed_bounds = explicit_tone && !has_sop &&
-        (!mid_bias || (args->cb1_cm4.active && args->cb1_cm4.max_pq / 4095.0f <= tone.input_max)) &&
+        (!mid_bias || cb1_scene_contained(args, &tone)) &&
         !mapping && !compression && !creative &&
         !cb1_neutral_cm29 && !(args->feature_map && params->contrast_recovery) &&
         tone.input_min == tone.output_min;

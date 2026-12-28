@@ -1043,11 +1043,18 @@ static void pl_shader_tests(pl_gpu gpu)
         args.dst.hdr.max_luma = white;
         args.dst.hdr.min_luma = PL_COLOR_HDR_BLACK;
         args.dst.transfer = PL_COLOR_TRC_LINEAR;
-        for (int clip = 0; clip <= 1; clip++) {
+        for (int clip = 0; clip <= 2; clip++) {
             if (clip) {
                 tone.function = &pl_tone_map_clip;
+                tone.lut_size = 4096;
+                // PQ12 2669 is 396.9971 nits. Float PQ can round the display
+                // below this scene even though the entire curve fits.
+                if (clip == 2) {
+                    args.dst.hdr.max_luma = 397;
+                    tone.output_max = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 397);
+                }
                 tone.input_max = tone.output_max;
-                args.cb1_cm4.max_pq = 3000;
+                args.cb1_cm4.max_pq = clip == 2 ? 2669 : 3000;
                 args.dst.hdr.min_luma = black;
             }
             float untrimmed = 0;
@@ -1073,9 +1080,12 @@ static void pl_shader_tests(pl_gpu gpu)
                         REQUIRE(pixels[0][1][c] == pixels[0][2][c]);
                     else
                         REQUIRE(pixels[0][1][c] < pixels[0][2][c]);
-                    REQUIRE(pixels[0][2][c] == white / PL_COLOR_SDR_WHITE);
+                    REQUIRE(pixels[0][2][c] == args.dst.hdr.max_luma / PL_COLOR_SDR_WHITE);
                     // Above scene white but below the display limit in Clip.
-                    REQUIRE(pixels[0][4][c] < pixels[0][2][c]);
+                    if (clip == 2)
+                        REQUIRE(pixels[0][4][c] == pixels[0][2][c]);
+                    else
+                        REQUIRE(pixels[0][4][c] < pixels[0][2][c]);
                 }
                 // Mid changes the interior of both curves, never their bounds.
                 const float interior = pixels[0][3][0];
