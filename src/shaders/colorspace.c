@@ -2242,7 +2242,13 @@ static bool cb1_calibrate_curve(const struct pl_cb1_luminance_curve *curve,
             return false;
         prev_pq = input_pq;
         prev_baseline_pq = pq;
-        neutral &= fabsf(baseline - y) <= fmaxf(1e-5f, y * 5e-5f);
+        const float delta = fabsf(baseline - y);
+        if (neutral && delta > y * 5e-5f) {
+            // The float round trip can lose relative precision in nits.
+            // An absolute tolerance alone hides a whole PQ12 step near black.
+            neutral = delta <= 1e-5f &&
+                      fabsf(pq - pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, y)) <= pq * 5e-5f;
+        }
         out->source[out->count] = baseline;
         out->output[out->count++] = y;
     }
