@@ -7,7 +7,34 @@
 
 //#define PRINT_LUTS
 
-static void test_cm4_peak_order(void)
+// Independent Hermite basis. The production implementation expands the
+// two polynomials once per LUT. Verify the interpolation and both tangents.
+static double cm4_reference(const struct pl_tone_map_params *p, double x)
+{
+    const double black = p->input_min, s = p->input_max - black;
+    const double t = p->output_max - black, m = fmax(0, p->input_avg - black);
+    const double k = fmin(t / 2, p->constants.knee_minimum);
+    const double a = fmax(0, m - k) / (s - k), gap = s - t + k;
+    const double q = fmin(2 - sqrt(3), t / s);
+    const double y = fmin(fmin(m, t - (s - m) * q), fmax(fmax(m * q, m + t - s),
+                          m - a * a * gap * (1 + (1 - a) * gap / (s - k))));
+    const double slope = fmin(1 + y - m, pow((q + sqrt(3 * q * (4 - q))) / 2, 2));
+    const double start = fmin(m - y, fmax(0, p->cb1_cm4_min_pq / 4095.0 - black));
+    x -= black;
+    if (x <= start)
+        return black;
+    if (x >= s)
+        return p->output_max;
+    const bool lower = x < m;
+    const double len = lower ? m - start : s - m, rise = lower ? y : t - y;
+    const double u = (x - (lower ? start : m)) / len;
+    const double tail = rise * rise / len;
+    const double v0 = lower ? tail : len * slope, v1 = lower ? len * slope : tail;
+    return black + (lower ? 0 : y) + u * u * (3 - 2 * u) * rise +
+           u * (1 - u) * ((1 - u) * v0 - u * v1);
+}
+
+static void test_cm4_source_peaks(void)
 {
     struct pl_tone_map_params p = {
         .function = &pl_tone_map_st2094_10,
@@ -26,14 +53,13 @@ static void test_cm4_peak_order(void)
                 p.input_min = p.output_min = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
                                                           k == 0 ? 0 : k == 1 ? 0.005f : 1);
                 // Compare at fixed input light, not the same index in resized LUTs.
-                float prev = p.output_max;
                 for (int peak = 3079; peak <= 4095; peak += 8) {
                     p.input_max = peak / 4095.0f;
                     if (p.input_max <= p.output_max)
                         continue;
                     float v = pl_tone_map_sample(probe, &p);
-                    REQUIRE(v >= p.output_min && v <= prev);
-                    prev = v;
+                    REQUIRE(v >= p.output_min && v <= p.output_max);
+                    REQUIRE(fabs(v - cm4_reference(&p, probe)) < 3e-7);
                 }
             }
         }
@@ -64,10 +90,7 @@ static void test_cm4_display_peak_order(void)
                     p.input_avg = means[k] / 4095.0f;
                     float v = pl_tone_map_sample(probe, &p);
                     REQUIRE(v >= prev[k] && v >= p.output_min && v <= p.output_max);
-                    // The unbounded join for this scene is below 50 nits.
-                    // The first supported target keeps its own response.
-                    if (floors[i] == 0.5f && maxima[j] == 3849 && means[k] == 354 && !t)
-                        REQUIRE(fabsf(v - 0.184273f) < 2e-5f);
+                    REQUIRE(fabs(v - cm4_reference(&p, probe)) < 3e-7);
                     prev[k] = v;
                 }
             }
@@ -75,7 +98,7 @@ static void test_cm4_display_peak_order(void)
     }
 }
 
-static void test_cm4_peak_cache(void)
+static void test_cm4_stateless(void)
 {
     const struct pl_tone_map_params p = {
         .function = &pl_tone_map_st2094_10,
@@ -88,16 +111,18 @@ static void test_cm4_peak_cache(void)
     const float probe = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 100);
     const float base = pl_tone_map_sample(probe, &p);
     // Alternate targets and knees. Returning to the original parameters
-    // must rebuild the same envelope as a cold calculation.
-    for (int i = 0; i < 5; i++) {
+    // must give the same response regardless of the previous scene.
+    for (int i = 0; i < 6; i++) {
         struct pl_tone_map_params other = p;
         switch (i) {
         case 0: other.input_min = other.output_min = 0.1f; break;
         case 1: other.output_max = 0.6f; break;
-        case 2: other.constants.knee_adaptation = 1.0f; break;
+        case 2: other.constants.knee_minimum = 0.2f; break;
         case 3: other.input_max = 3849 / 4095.0f; break;
         case 4: other.input_avg = 0.7f; break;
+        case 5: other.cb1_cm4_min_pq = 354; break;
         }
+        REQUIRE(!pl_tone_map_params_equal(&other, &p));
         REQUIRE(pl_tone_map_sample(probe, &other) != base);
         REQUIRE(pl_tone_map_sample(probe, &p) == base);
     }
@@ -121,20 +146,21 @@ static void test_cm4_scene_pivot(void)
         const struct pl_tone_map_params neutral = p;
         p.cb1_cm4_pivot = true;
         REQUIRE(!pl_tone_map_params_equal(&p, &neutral));
-        float prev = 1;
         for (int mean = 0; mean <= 3849; mean++) {
             p.input_avg = mean / 4095.0f;
             const float light = pl_tone_map_sample(probe, &p);
-            REQUIRE(light < prev);
-            prev = light;
+            REQUIRE(fabs(light - cm4_reference(&p, probe)) < 3e-7);
             if (mean % 512 && mean != 3849)
                 continue;
             float lut[1024];
             pl_tone_map_generate(lut, &p);
             REQUIRE_FEQ(lut[0], p.output_min, 1e-5);
             REQUIRE_FEQ(lut[1023], p.output_max, 1e-5);
-            for (int j = 1; j < PL_ARRAY_SIZE(lut); j++)
+            for (int j = 1; j < PL_ARRAY_SIZE(lut); j++) {
                 REQUIRE(isfinite(lut[j]) && lut[j] >= lut[j - 1]);
+                double x = p.input_min + (p.input_max - (double) p.input_min) * j / 1023;
+                REQUIRE(fabs(lut[j] - cm4_reference(&p, x)) < 5e-7);
+            }
         }
 
         // Without scene statistics the opt-in must have no effect.
@@ -144,6 +170,36 @@ static void test_cm4_scene_pivot(void)
         p.cb1_cm4_pivot = false;
         REQUIRE(absent == pl_tone_map_sample(probe, &p));
         p.input_avg_present = true;
+    }
+}
+
+static void test_cm4_short_spans(void)
+{
+    struct pl_tone_map_params p = {
+        .function = &pl_tone_map_st2094_10,
+        .constants = { PL_TONE_MAP_CONSTANTS },
+        .input_scaling = PL_HDR_PQ, .output_scaling = PL_HDR_PQ,
+        .input_min = 0.1f, .output_min = 0.1f, .input_max = 1,
+        .input_avg_present = true, .cb1_cm4_pivot = true, .lut_size = 1024,
+    };
+    const float boundary = 0.1 + 0.9 * (2 - sqrt(3));
+    const float targets[] = {0.11f, boundary - 1e-6f, boundary, boundary + 1e-6f,
+                             nextafterf(1, 0)};
+    const float means[] = {0, 0.1f, nextafterf(0.1f, 1), 0.5f, nextafterf(1, 0), 1};
+    for (int i = 0; i < PL_ARRAY_SIZE(means); i++) {
+        p.input_avg = means[i];
+        p.cb1_cm4_min_pq = i % 2 ? 850 : 0;
+        for (int k = 0; k < PL_ARRAY_SIZE(targets); k++) {
+            float lut[1024];
+            p.output_max = targets[k];
+            pl_tone_map_generate(lut, &p);
+            REQUIRE(lut[0] == p.output_min && lut[1023] == p.output_max);
+            for (int j = 1; j < PL_ARRAY_SIZE(lut); j++) {
+                REQUIRE(lut[j] >= lut[j - 1]);
+                double x = p.input_min + (1.0 - p.input_min) * j / 1023;
+                REQUIRE(fabs(lut[j] - cm4_reference(&p, x)) < 5e-7);
+            }
+        }
     }
 }
 
@@ -248,9 +304,10 @@ int main()
 {
     test_display_curve_near_black();
     test_cm4_sample();
-    test_cm4_peak_order();
+    test_cm4_source_peaks();
     test_cm4_display_peak_order();
-    test_cm4_peak_cache();
+    test_cm4_stateless();
+    test_cm4_short_spans();
     test_cm4_scene_pivot();
     pl_log log = pl_test_logger();
 

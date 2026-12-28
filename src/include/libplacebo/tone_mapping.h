@@ -169,6 +169,8 @@ struct pl_tone_map_params {
     // Player-led CM 4.0: input_avg is the resolved scene pivot, including
     // analysis offsets. Only used for forward ST 2094-10 compression.
     bool cb1_cm4_pivot;
+    // Effective L1 + L3 scene minimum in PQ12, distinct from display black.
+    uint16_t cb1_cm4_min_pq;
 };
 
 #define pl_tone_map_params(...) (&(struct pl_tone_map_params) { __VA_ARGS__ });
