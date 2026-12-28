@@ -60,6 +60,7 @@ bool pl_tone_map_params_equal(const struct pl_tone_map_params *a,
            a->input_avg == b->input_avg &&
            a->input_avg_present == b->input_avg_present &&
            a->cb1_cm4_pivot == b->cb1_cm4_pivot &&
+           (!a->cb1_cm4_pivot || a->cb1_cm4_min_pq == b->cb1_cm4_min_pq) &&
            a->output_min == b->output_min &&
            a->output_max == b->output_max &&
            constants_equal(&a->constants, &b->constants) &&
@@ -122,8 +123,7 @@ static struct pl_tone_map_params fix_params(const struct pl_tone_map_params *par
     struct pl_tone_map_params fixed = *params;
     pl_tone_map_params_infer(&fixed);
 
-    // Keep authored scene statistics on their native PQ grid. The CM4
-    // evaluator performs the linear-light rational in double precision.
+    // Keep authored scene statistics on their native PQ grid.
     if (fixed.cb1_cm4_pivot && fixed.input_avg_present &&
         fixed.function == &pl_tone_map_st2094_10 &&
         fixed.input_scaling == PL_HDR_PQ && fixed.output_scaling == PL_HDR_PQ &&
@@ -466,188 +466,55 @@ const struct pl_tone_map_function pl_tone_map_st2094_40 = {
     .map = st2094_40,
 };
 
-// Single-precision PQ round trips can reverse adjacent mean codes. These
-// conversions only run when evaluating the CM4 curve, never per GPU pixel.
-static double cm4_pq(double linear)
-{
-    const double v = pow(linear, PQ_M1);
-    return pow((PQ_C1 + PQ_C2 * v) / (1 + PQ_C3 * v), PQ_M2);
-}
-
-// For equal black levels the three-point ST 2094-10 rational reduces to
-// v = a*u / (1 + (a-1)*u) in normalized linear light. A knee (x,y)
-// determines a by the ratio of its output and input odds.
-static double cm4_log_slope(const struct pl_tone_map_params *p, double black,
-                            double src, double dst, float position)
-{
-    struct pl_tone_map_params ref = *p;
-    ref.input_avg = PL_MIX(p->input_min, p->input_max, position);
-    float kx, ky;
-    st2094_pick_knee(&kx, &ky, &ref);
-    const double x = cm4_linear(kx), y = cm4_linear(ky);
-    if (!(x > black && x < src && y > black && y < dst))
-        return NAN;
-    return log((y - black) * (src - x) / ((x - black) * (dst - y)));
-}
-
-struct cm4_knees {
-    double limit, mid, high;
-};
-
-static struct cm4_knees cm4_knees(const struct pl_tone_map_params *p,
-                                  double black, double src, double dst)
-{
-    const struct pl_tone_map_constants *k = &p->constants;
-    // The automatic low and default knees can be in reverse order. Pool
-    // them in log space and keep the high knee as the shoulder anchor.
-    return (struct cm4_knees) {
-        .limit = log((src - black) / (dst - black)),
-        .mid = (cm4_log_slope(p, black, src, dst, k->knee_minimum) +
-                cm4_log_slope(p, black, src, dst, k->knee_default)) / 2,
-        .high = cm4_log_slope(p, black, src, dst, k->knee_maximum),
-    };
-}
-
-static double cm4_scene_log_slope(const struct pl_tone_map_params *p, struct cm4_knees k)
-{
-    // The scene statistic lives in source PQ, independent of display black.
-    const double t = PL_CLAMP((double) p->input_avg / p->input_max, 0, 1);
-    const double d = p->constants.knee_default, h = p->constants.knee_maximum;
-    const double limit = k.limit, mid = k.mid, high = k.high;
-    if (!(limit > mid && mid > high && high > 0 && h > d))
-        return (1 - t) * limit;
-
-    // Keep a strictly descending tangent even outside the knee window.
-    // The blend has zero slope at both joins and zero curvature at onset.
-    // Thus 0 <= log(a) <= limit and increasing the mean never lifts a pixel.
-    const double slope = fmin(limit - mid, fmin(high, mid - high));
-    const double z = PL_CLAMP((t - d) / (h - d), 0, 1);
-    const double blend = z * z * z * (4 - 3 * z);
-    return mid - slope * (t - d) + (high - mid + slope * (h - d)) * blend;
-}
-
-struct cm4_anchors {
-    struct cm4_knees target, join;
-};
-
-static struct cm4_anchors cm4_anchors(const struct pl_tone_map_params *p,
-                                      double black, double src, double dst,
-                                      float min_target)
-{
-    struct cm4_anchors a = {.target = cm4_knees(p, black, src, dst)};
-    const struct pl_tone_map_constants *c = &p->constants;
-    const float d = c->knee_default, h = c->knee_maximum;
-    if (!black || p->output_max <= min_target || h <= d)
-        return a;
-
-    // At this target the adapted default knee leaves its upper bound:
-    // d * ((1 - adaptation) * source + adaptation * target) = h * target,
-    // with both spans measured from display black in PQ.
-    const float ratio = d * (1 - c->knee_adaptation) / (h - d * c->knee_adaptation);
-    const float join = fmaxf(min_target, PL_MIX(p->input_min, p->input_max, ratio));
-    if (join < p->output_max) {
-        struct pl_tone_map_params ref = *p;
-        ref.output_max = join;
-        a.join = cm4_knees(&ref, black, src, cm4_linear(join));
-    }
-    return a;
-}
-
-static double cm4_log_gain(const struct pl_tone_map_params *p, struct cm4_anchors a)
-{
-    // At raised black the tangent can fall just beyond the knee transition.
-    // Compare physical gains before taking the envelope over source peaks.
-    double gain = cm4_scene_log_slope(p, a.target) - a.target.limit;
-    if (a.join.limit > 0)
-        gain = fmax(gain, cm4_scene_log_slope(p, a.join) - a.join.limit);
-    return gain;
-}
-
-static double cm4_scene_slope(const struct pl_tone_map_params *p, double black,
-                              double src, double dst)
-{
-    // The saturation probe and LUT request the same curve. Cache only its
-    // scalar coefficient, keyed by every input used in the knee calculation.
-    static _Thread_local struct {
-        float black, src, dst, avg;
-        struct pl_tone_map_constants constants;
-        double a;
-    } last;
-    if (last.a && last.black == p->input_min && last.src == p->input_max &&
-        last.dst == p->output_max && last.avg == p->input_avg &&
-        constants_equal(&last.constants, &p->constants))
-        return last.a;
-
-    // These knots depend on the target, not the changing scene mean. Share
-    // one PQ12 table. Concurrent renderers can calculate directly without
-    // waiting or reading another display's data.
-    static atomic_flag busy = ATOMIC_FLAG_INIT;
-    static struct {
-        float black, dst;
-        struct pl_tone_map_constants constants;
-        struct cm4_anchors knots[4096];
-    } table;
-    const bool owner = !atomic_flag_test_and_set_explicit(&busy, memory_order_acquire);
-    if (owner && (table.black != p->input_min || table.dst != p->output_max ||
-                  !constants_equal(&table.constants, &p->constants))) {
-        table.black = p->input_min;
-        table.dst = p->output_max;
-        table.constants = p->constants;
-        memset(table.knots, 0, sizeof(table.knots));
-    }
-
-    // CB1 player-led targets start at 50 nits. Do not let an unreachable
-    // display influence the response at the first supported peak.
-    const float min_target = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 50);
-    const struct cm4_anchors current = cm4_anchors(p, black, src, dst, min_target);
-    const double slope = cm4_scene_log_slope(p, current.target);
-    // At fixed mean a higher source peak must not lift the midtones.
-    // The rational's black tangent is a * (dst-black) / (src-black).
-    // Keep its lower envelope over the independently authored PQ12 peaks.
-    double gain = cm4_log_gain(p, current);
-    struct pl_tone_map_params ref = *p;
-    for (int i = (int) fmin(4095, p->input_max * 4095); i > 0; i--) {
-        ref.input_max = i / 4095.0f;
-        if (ref.input_max >= p->input_max)
-            continue;
-        if (ref.input_max <= p->output_max)
-            break;
-        struct cm4_anchors k;
-        if (owner && table.knots[i].target.limit > 0) {
-            k = table.knots[i];
-        } else {
-            k = cm4_anchors(&ref, black, cm4_linear(ref.input_max), dst, min_target);
-            if (owner)
-                table.knots[i] = k;
-        }
-        if (-k.target.limit >= gain) // a >= 1 for every remaining candidate
-            break;
-        gain = fmin(gain, cm4_log_gain(&ref, k));
-    }
-    if (owner)
-        atomic_flag_clear_explicit(&busy, memory_order_release);
-
-    last.black = p->input_min;
-    last.src = p->input_max;
-    last.dst = p->output_max;
-    last.avg = p->input_avg;
-    last.constants = p->constants;
-    last.a = exp(gain == slope - current.target.limit ? slope : gain + current.target.limit);
-    return last.a;
-}
-
+// Player-led ST 2094-10 policy. Join two Hermite spans at the effective
+// average in PQ. Only the LUT changes, the shader still samples it once.
 static void cm4_map(float *lut, const struct pl_tone_map_params *params)
 {
-    const double black = cm4_linear(params->input_min);
-    const double src = cm4_linear(params->input_max);
-    const double dst = cm4_linear(params->output_max);
-    const double a = cm4_scene_slope(params, black, src, dst);
+    const double black = params->input_min;
+    const double src = params->input_max - black;
+    const double dst = params->output_max - black;
+    const double mean = PL_CLAMP(params->input_avg - black, 0, src);
+    const double knee = fmin(dst / 2, params->constants.knee_minimum);
+    const double u = fmax(0, mean - knee) / (src - knee);
+    const double loss = src - dst + knee;
+    const double drop = loss * u * u * (1 + loss / (src - knee) * (1 - u));
+
+    // Reserve a minimum secant on both spans. For a secant q and endpoint
+    // slope q², the Hermite derivative stays nonnegative up to a shared
+    // slope of (q + sqrt(3q(4-q)))²/4, reaching unity at q = 2 - sqrt(3).
+    const double q = fmin(dst / src, 2 - sqrt(3.0));
+    const double lo = fmax(0, src - dst - (1 - q) * (src - mean));
+    const double hi = fmin(src - dst, (1 - q) * mean);
+    const double shift = PL_CLAMP(drop, lo, fmax(lo, hi));
+    const double bound = (q + sqrt(3 * q * (4 - q))) / 2;
+    const double slope = fmin(1 - shift, bound * bound);
+    const double pivot = mean - shift;
+
+    // Apply the authored floor only once, in proportion to the available
+    // displacement. At unity compression the mapping tends to identity.
+    const double floor = PL_CLAMP(params->cb1_cm4_min_pq / 4095.0 - black, 0, shift);
+    const double left = mean - floor, right = src - mean;
+    const double il = left > 0 ? 1 / left : 0;
+    const double ir = right > 0 ? 1 / right : 0;
+    const double l = pivot * il, h = (dst - pivot) * ir;
+    const double a = l * l;
+    const double b = (3 * l - 2 * a - slope) * il;
+    const double c = (a + slope - 2 * l) * il * il;
+    const double e = (3 * h - 2 * slope - h * h) * ir;
+    const double f = (h * h + slope - 2 * h) * ir * ir;
+
     FOREACH_LUT(lut, x) {
-        if (x <= params->input_min || x >= params->input_max) {
-            x = x <= params->input_min ? params->output_min : params->output_max;
+        const double v = x - black;
+        if (v <= floor) {
+            x = params->output_min;
+        } else if (v >= src) {
+            x = params->output_max;
+        } else if (v <= mean) {
+            const double z = v - floor;
+            x = black + z * (a + z * (b + z * c));
         } else {
-            const double u = (cm4_linear(x) - black) / (src - black);
-            x = cm4_pq(black + (dst - black) * a * u / (1 + (a - 1) * u));
+            const double z = v - mean;
+            x = black + pivot + z * (slope + z * (e + z * f));
         }
     }
 }
