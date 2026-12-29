@@ -942,6 +942,19 @@ void pl_shader_encode_color_ex(pl_shader sh, const struct pl_color_encode_args *
         ));
         pl_transform3x3_invert(&tr);
 
+        // Inverting the decode matrix can put video black one ULP below its
+        // integer code. Encode unshifted RGB directly from the legal range.
+        const int depth = PL_DEF(repr->bits.sample_depth, repr->bits.color_depth);
+        if (repr->sys == PL_COLOR_SYSTEM_RGB && repr->levels == PL_COLOR_LEVELS_LIMITED &&
+            depth >= 8 && depth <= 16 && !repr->bits.bit_shift &&
+            PL_DEF(repr->bits.color_depth, depth) == depth) {
+            const float unit = (float) (1u << (depth - 8)) / ((1u << depth) - 1);
+            for (int c = 0; c < 3; c++) {
+                tr.mat.m[c][c] = 219 * unit;
+                tr.c[c] = 16 * unit;
+            }
+        }
+
         ident_t cmat = sh_var(sh, (struct pl_shader_var) {
             .var  = pl_var_mat3("cmat"),
             .data = PL_TRANSPOSE_3X3(tr.mat.m),
@@ -1138,9 +1151,15 @@ void pl_shader_delinearize(pl_shader sh, const struct pl_color_space *csp)
         csp->transfer != PL_COLOR_TRC_HLG &&
         (csp_max != 1 || csp_min != 0))
     {
-        GLSL("color.rgb = "$" * color.rgb + vec3("$"); \n",
-             SH_FLOAT(1 / (csp_max - csp_min)),
-             SH_FLOAT(-csp_min / (csp_max - csp_min)));
+        if (csp_min > 0 && (csp->transfer == PL_COLOR_TRC_GAMMA22 ||
+                            csp->transfer == PL_COLOR_TRC_GAMMA24)) {
+            GLSL("color.rgb = (color.rgb - vec3("$")) * "$"; \n",
+                 SH_FLOAT(csp_min), SH_FLOAT(1 / (csp_max - csp_min)));
+        } else {
+            GLSL("color.rgb = "$" * color.rgb + vec3("$"); \n",
+                 SH_FLOAT(1 / (csp_max - csp_min)),
+                 SH_FLOAT(-csp_min / (csp_max - csp_min)));
+        }
     }
 
     if (csp->transfer != PL_COLOR_TRC_SCRGB)
@@ -3812,6 +3831,23 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         }
     }
 
+    // Exact source black has no hue. Keep it out of the PQ round trip and
+    // the quantized gamut LUT, unless the authored curve lifts the endpoint.
+    const bool sdr_black = src.transfer == PL_COLOR_TRC_PQ &&
+        (dst.transfer == PL_COLOR_TRC_GAMMA22 || dst.transfer == PL_COLOR_TRC_GAMMA24) &&
+        !explicit_tone && !mapping && !params->visualize_lut && !params->show_clipping &&
+        (!authored || !authored->count || authored->output[0] <= dst.hdr.min_luma) &&
+        pl_cb1_source_tone_nits(&source_tone, 0) == 0;
+    if (sdr_black) {
+        float floor_norm;
+        pl_color_space_nominal_luma_ex(pl_nominal_luma_params(
+            .color = &dst, .metadata = PL_HDR_METADATA_HDR10,
+            .scaling = PL_HDR_NORM, .out_min = &floor_norm));
+        GLSL("if (all(lessThanEqual(color.rgb, vec3(0.0)))) { \n"
+             "    color.rgb = vec3("$"); \n"
+             "} else { \n", SH_FLOAT(pl_signal_black(floor_norm, PL_HDR_NORM)));
+    }
+
     // Full path: convert input from normalized RGB to IPT
     ident_t rgb2lms_i = SH_MAT3(rgb2lms);
     const bool preserve_gray = explicit_tone ||
@@ -4249,6 +4285,9 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
         }
         GLSL("#undef tone_map \n");
     }
+
+    if (sdr_black)
+        GLSL("}\n");
 
 done:
     if (!apply_target_processing(sh,args->state,processing,&dst,studio_peak,rect,
