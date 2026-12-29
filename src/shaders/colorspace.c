@@ -1446,6 +1446,7 @@ struct sh_color_map_obj {
         unsigned mapping;
         float mastering_peak, reference_white;
         struct pl_cb1_compressor compressor;
+        bool adaptive;
         struct pl_cb1_hdr_mapping hdr_mapping;
         struct pl_cb1_quick_tone source_tone;
         pl_shader_obj lut;
@@ -2162,6 +2163,7 @@ struct tone_lut_params {
     unsigned mapping;
     float mastering_peak, reference_white, target_peak;
     struct pl_cb1_compressor compressor;
+    const struct pl_cb1_adaptive_curve *adaptive;
     struct pl_cb1_hdr_mapping hdr_mapping;
     struct pl_cb1_quick_tone source_tone;
     bool *valid;
@@ -2413,7 +2415,8 @@ static void fill_tone_lut(void *data, const struct sh_lut_params *params)
             const float pq = (float) i / (p->tone.lut_size - 1);
             const float input = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pq);
             const float corrected = pl_cb1_source_tone_nits(&p->source_tone, input);
-            const float output = pl_cb1_mastered_base(p->hdr_mapping.mode) ?
+            const float output = p->adaptive ? pl_cb1_adaptive_sample(p->adaptive, corrected) :
+                pl_cb1_mastered_base(p->hdr_mapping.mode) ?
                 pl_cb1_mastered_mapping_sample(p->hdr_mapping, corrected, black) :
                 pl_cb1_hdr_mapping_sample(p->hdr_mapping, corrected);
             values[i] = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, fmaxf(black, output));
@@ -3948,7 +3951,9 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                 return;
             }
             bool valid = true;
-            struct tone_lut_params lut_params = {.tone=tone,.exposure=dt_exposure,.valid=&valid,
+            const struct pl_cb1_adaptive_curve *adaptive =
+                hdr_mapping.mode == PL_CB1_BASE_DYNAMIC_ADAPTIVE_HDR ? authored->adaptive : NULL;
+            struct tone_lut_params lut_params = {.adaptive=adaptive,.tone=tone,.exposure=dt_exposure,.valid=&valid,
                 .mapping=mapping,.mastering_peak=mastering_peak,.reference_white=reference_white,
                 .target_peak=requested_target,.compressor=compressor,.hdr_mapping=hdr_mapping,
                 .source_tone=source_tone,.shadow_offset=shadow_offset,.mid_bias=mid_bias};
@@ -3964,7 +3969,8 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                 .method     = SH_LUT_LINEAR,
                 .width      = tone.lut_size,
                 .comps      = 1,
-                .update     = !pl_tone_map_params_equal(&tone, &obj->tone.params) ||
+                .update     = adaptive || obj->tone.adaptive ||
+                              !pl_tone_map_params_equal(&tone, &obj->tone.params) ||
                               mapping != obj->tone.mapping ||
                               compressor.threshold_nits != obj->tone.compressor.threshold_nits ||
                               compressor.ratio != obj->tone.compressor.ratio ||
@@ -3992,6 +3998,7 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
             }
             obj->tone.mapping = mapping;
             obj->tone.compressor = compressor;
+            obj->tone.adaptive = !!adaptive;
             obj->tone.hdr_mapping = hdr_mapping;
             obj->tone.source_tone = source_tone;
             obj->tone.mastering_peak = mastering_peak;

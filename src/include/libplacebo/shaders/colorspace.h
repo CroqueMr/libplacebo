@@ -470,8 +470,10 @@ struct pl_cb1_luminance_curve {
     struct pl_cb1_hdr_mapping hdr_mapping;
 #ifdef __cplusplus
     pl_buf dynamic_peak = nullptr;
+    const struct pl_cb1_adaptive_curve *adaptive = nullptr;
 #else
     pl_buf dynamic_peak;
+    const struct pl_cb1_adaptive_curve *adaptive;
 #endif
 };
 

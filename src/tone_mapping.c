@@ -820,6 +820,69 @@ float pl_cb1_dynamic_expansion_sample(struct pl_cb1_hdr_mapping m, float nits)
     return cb1_expansion_anchor_peak(nits, mapped, peak, target, scene * scene);
 }
 
+static float adaptive_knot(float target, int i)
+{
+    const float t = (float) i / PL_CB1_ADAPTIVE_STEPS;
+    return 10 + (target - 10) * t * t;
+}
+
+float pl_cb1_adaptive_sample(const struct pl_cb1_adaptive_curve *c, float nits)
+{
+    if (nits <= 10 || nits >= c->target)
+        return nits;
+    const float t = sqrtf((nits - 10) / (c->target - 10));
+    const int i = PL_MIN((int) (t * PL_CB1_ADAPTIVE_STEPS), PL_CB1_ADAPTIVE_STEPS - 1);
+    const float lo = adaptive_knot(c->target, i);
+    const float f = (nits - lo) / (adaptive_knot(c->target, i + 1) - lo);
+    return nits + c->extra[i] + f * (c->extra[i + 1] - c->extra[i]);
+}
+
+bool pl_cb1_adaptive_advance(struct pl_cb1_adaptive_curve *c,
+                             struct pl_cb1_hdr_mapping m, double pts)
+{
+    const bool moving = c->moving;
+    if (m.mode != PL_CB1_BASE_DYNAMIC_ADAPTIVE_HDR || !isfinite(pts) ||
+        !pl_cb1_hdr_mapping_valid(m)) {
+        c->target = 0;
+        c->moving = false;
+        return moving;
+    }
+
+    const float master = m.dynamic.fallback_peak;
+    const double dt = pts - c->pts;
+    const bool reset = c->target != m.target_peak || c->master != master || dt < 0 || dt > 1;
+    if (!reset && !dt)
+        return false;
+    c->pts = pts;
+    if (!reset && !moving && c->peak == m.source_peak && c->average == m.dynamic.scene_average)
+        return false;
+
+    c->target = m.target_peak;
+    c->master = master;
+    c->peak = m.source_peak;
+    c->average = m.dynamic.scene_average;
+    float desired[PL_CB1_ADAPTIVE_STEPS + 1], change = 0;
+    for (int i = 0; i <= PL_CB1_ADAPTIVE_STEPS; i++) {
+        const float x = adaptive_knot(c->target, i);
+        desired[i] = pl_cb1_dynamic_expansion_sample(m, x) - x;
+        if (!reset)
+            change = fmaxf(change, fabsf(desired[i] - c->extra[i]));
+    }
+
+    // Legacy Adaptive limits the largest change of the whole expansion in
+    // nits per second. One blend factor preserves order across the curve.
+    const double budget = .5 * dt * fmax(fabs(c->target - master), .12 * (master - 10));
+    c->moving = !reset && change > budget;
+    if (c->moving) {
+        const float alpha = budget / change;
+        for (int i = 0; i <= PL_CB1_ADAPTIVE_STEPS; i++)
+            c->extra[i] += alpha * (desired[i] - c->extra[i]);
+    } else {
+        memcpy(c->extra, desired, sizeof(desired));
+    }
+    return moving || c->moving;
+}
+
 float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits)
 {
     if (m.mode == PL_CB1_BASE_DYNAMIC_LIBPLACEBO) {

@@ -169,6 +169,22 @@ PL_API_BEGIN
 PL_API float pl_cb1_standard_mapping_sample(enum pl_cb1_base_mode mode, float nits);
 PL_API float pl_cb1_dynamic_compression_sample(struct pl_cb1_hdr_mapping m, float nits);
 PL_API float pl_cb1_dynamic_expansion_sample(struct pl_cb1_hdr_mapping m, float nits);
+// Per-stream neutral Adaptive HDR transition. Zero on a stream/profile change.
+// Advance once per picture in presentation seconds, including between readings.
+// Borrow the curve for rendering only while moving. At rest use the analytical
+// mapping, including its exact source-peak anchor.
+#define PL_CB1_ADAPTIVE_STEPS 1024
+struct pl_cb1_adaptive_curve {
+    float extra[PL_CB1_ADAPTIVE_STEPS + 1];
+    float target, master, peak, average;
+    double pts;
+    bool moving;
+};
+
+PL_API bool pl_cb1_adaptive_advance(struct pl_cb1_adaptive_curve *curve,
+                                   struct pl_cb1_hdr_mapping mapping, double pts);
+PL_API float pl_cb1_adaptive_sample(const struct pl_cb1_adaptive_curve *curve, float nits);
+
 PL_API float pl_cb1_st2094_10_sample(struct pl_cb1_hdr_mapping m, float nits, float black);
 PL_API float pl_cb1_mastered_mapping_sample(struct pl_cb1_hdr_mapping m, float nits, float black);
 PL_API_END

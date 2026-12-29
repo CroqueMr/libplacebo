@@ -378,8 +378,50 @@ static void test_dynamic_scene_stats(void)
     REQUIRE(pl_cb1_update_scene_stats(&scene, s, 1) == 100);
 }
 
+static void test_adaptive_transition(void)
+{
+    for (int fps = 24; fps <= 60; fps += 36) {
+        struct pl_cb1_adaptive_curve c = {0};
+        struct pl_cb1_hdr_mapping m = {
+            .mode = PL_CB1_BASE_DYNAMIC_ADAPTIVE_HDR, .target_peak = 2000,
+            .dynamic = {.strength = 1, .fallback_peak = 1000},
+        };
+        REQUIRE(!pl_cb1_adaptive_advance(&c, m, 0));
+        m.source_peak = 1000;
+        float last = 1000;
+        for (int frame = 1; frame <= 3 * fps; frame++) {
+            double pts = (double) frame / fps;
+            pl_cb1_adaptive_advance(&c, m, pts);
+            const float y = c.moving ? pl_cb1_adaptive_sample(&c, 1000) :
+                                      pl_cb1_dynamic_expansion_sample(m, 1000);
+            REQUIRE(y >= last && y - last <= 1000.0 / (2 * fps) + 0.01);
+            if (frame < fps)
+                REQUIRE(y > last);
+            REQUIRE(!pl_cb1_adaptive_advance(&c, m, pts));
+            REQUIRE(pl_cb1_adaptive_sample(&c, 10) == 10);
+            REQUIRE(pl_cb1_adaptive_sample(&c, 3000) == 3000);
+            last = y;
+        }
+        REQUIRE(!c.moving && last == 2000);
+        m.source_peak = 80;
+        REQUIRE(pl_cb1_adaptive_advance(&c, m, 3.1));
+        REQUIRE(c.moving && pl_cb1_adaptive_sample(&c, 1000) > 1949);
+        REQUIRE(pl_cb1_adaptive_advance(&c, m, 1));
+        REQUIRE(!c.moving && pl_cb1_adaptive_sample(&c, 1000) == 1000);
+        m.source_peak = 1000;
+        REQUIRE(!pl_cb1_adaptive_advance(&c, m, 3));
+        REQUIRE(!c.moving);
+        m.dynamic.scene_average = 300;
+        REQUIRE(pl_cb1_adaptive_advance(&c, m, 3.01));
+        m.mode = PL_CB1_BASE_DYNAMIC_EXPANSION;
+        REQUIRE(pl_cb1_adaptive_advance(&c, m, 3.02));
+        REQUIRE(!c.moving && !c.target);
+    }
+}
+
 int main()
 {
+    test_adaptive_transition();
     test_dynamic_scene_stats();
     test_dynamic_fade();
     test_display_curve_near_black();
