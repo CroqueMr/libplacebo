@@ -403,8 +403,21 @@ static void test_adaptive_transition(void)
             last = y;
         }
         REQUIRE(!c.moving && last == 2000);
+        // Below the rate limit, a held average still advances on all three
+        // pictures. Repeated presentation must not consume interpolation time.
+        m.dynamic.scene_average = 45;
+        float half = pl_cb1_adaptive_sample(&c, 500);
+        for (int i = 1; i <= 3; i++) {
+            double t = 3 + (double) i / fps;
+            REQUIRE(pl_cb1_adaptive_advance(&c, m, t));
+            REQUIRE(!pl_cb1_adaptive_advance(&c, m, t));
+            const float y = pl_cb1_adaptive_sample(&c, 500);
+            REQUIRE(y < half);
+            REQUIRE(c.moving == (i < 3));
+            half = y;
+        }
         m.source_peak = 80;
-        REQUIRE(pl_cb1_adaptive_advance(&c, m, 3.1));
+        REQUIRE(pl_cb1_adaptive_advance(&c, m, 3.1 + 3.0 / fps));
         REQUIRE(c.moving && pl_cb1_adaptive_sample(&c, 1000) > 1949);
         REQUIRE(pl_cb1_adaptive_advance(&c, m, 1));
         REQUIRE(!c.moving && pl_cb1_adaptive_sample(&c, 1000) == 1000);
