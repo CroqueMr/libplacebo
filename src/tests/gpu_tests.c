@@ -471,7 +471,7 @@ static void pl_cb1_reference_clip_tests(pl_gpu gpu)
 static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
 {
     if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430) ||
-        gpu->limits.max_ssbo_size < PL_CB1_DYNAMIC_BINS * sizeof(uint32_t))
+        gpu->limits.max_ssbo_size < PL_CB1_DYNAMIC_WORDS * sizeof(uint32_t))
         return;
 
     enum { W = 256, H = 256 };
@@ -488,7 +488,7 @@ static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
     REQUIRE(dp && out);
     const struct pl_color_space color = {
         .primaries=PL_COLOR_PRIM_BT_2020, .transfer=PL_COLOR_TRC_LINEAR};
-    uint32_t reference[PL_CB1_DYNAMIC_BINS] = {0};
+    uint32_t reference[PL_CB1_DYNAMIC_WORDS] = {0};
     for (int axis = 0; axis < 4; axis++) {
         for (int phase = 0; phase < 16; phase++) {
             for (int y = 0; y < H; y++) {
@@ -503,7 +503,7 @@ static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
             }
             pl_tex src = pl_tex_create(gpu, pl_tex_params(.w=W, .h=H,
                 .format=fmt, .sampleable=true, .initial_data=pixels));
-            const uint32_t zero[PL_CB1_DYNAMIC_BINS] = {0};
+            const uint32_t zero[PL_CB1_DYNAMIC_WORDS] = {0};
             pl_buf buf = pl_buf_create(gpu, pl_buf_params(.size=sizeof(zero),
                 .storable=true, .host_readable=true, .initial_data=zero));
             REQUIRE(src && buf);
@@ -511,7 +511,7 @@ static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
             REQUIRE(pl_shader_sample_direct(sh, pl_sample_src(.tex=src)));
             pl_shader_cb1_sample_dynamic_peak(sh, buf, &color, true, NULL);
             REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader=&sh, .target=out)));
-            uint32_t bins[PL_CB1_DYNAMIC_BINS];
+            uint32_t bins[PL_CB1_DYNAMIC_WORDS];
             REQUIRE(pl_buf_read(gpu, buf, 0, bins, sizeof(bins)));
             unsigned count = 0, bright = 0;
             for (int i = 0; i < PL_CB1_DYNAMIC_BINS; i++) {
@@ -519,6 +519,13 @@ static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
                 if (i > 160) bright += bins[i];
             }
             REQUIRE(count == W * H / 256 && bright == (axis < 2 ? 1 : 16));
+            struct pl_cb1_scene_peak scene = {0};
+            pl_cb1_update_scene_stats(&scene, bins, 1.0f);
+            REQUIRE_FEQ(scene.mapped_nits, 20 * PL_COLOR_SDR_WHITE, 0.005f);
+            const float average = (bright * pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ,
+                20 * PL_COLOR_SDR_WHITE) + (count - bright) * pl_hdr_rescale(PL_HDR_NITS,
+                PL_HDR_PQ, 0.5f * PL_COLOR_SDR_WHITE)) / count;
+            REQUIRE_FEQ(scene.average_pq, average, 0.00005f);
             if (!phase)
                 memcpy(reference, bins, sizeof(bins));
             else

@@ -98,6 +98,13 @@ struct pl_cb1_hdr_mapping {
 #define PL_CB1_DYNAMIC_BINS 192
 #define PL_CB1_DYNAMIC_BIN_GLSL "(1u + uint(clamp(floor(log2(max(v, 0.0009765625)) * 8.0) + 80.0, 0.0, 190.0)))"
 
+// Extended sample buffer. The histogram still provides the cut detector.
+// The maximum is in unsigned Q16 nits. The sum uses two words for UHD > 4K.
+#define PL_CB1_DYNAMIC_MAX PL_CB1_DYNAMIC_BINS
+#define PL_CB1_DYNAMIC_SUM (PL_CB1_DYNAMIC_MAX + 1)
+#define PL_CB1_DYNAMIC_CARRY (PL_CB1_DYNAMIC_SUM + 1)
+#define PL_CB1_DYNAMIC_WORDS (PL_CB1_DYNAMIC_CARRY + 1)
+
 struct pl_cb1_scene_peak {
     float peak_bin, middle_bin, mapped_nits, average_pq, average_nits;
 };
@@ -110,6 +117,9 @@ PL_API float pl_cb1_update_scene_peak(struct pl_cb1_scene_peak *state,
 // Zero uses the original speed for callers that zero-initialise the mapping.
 PL_API float pl_cb1_update_scene_peak_with_speed(struct pl_cb1_scene_peak *state,
     const uint32_t bins[PL_CB1_DYNAMIC_BINS], float speed);
+// Feed only extended observations to this state, in presentation order.
+PL_API float pl_cb1_update_scene_stats(struct pl_cb1_scene_peak *state,
+    const uint32_t stats[PL_CB1_DYNAMIC_WORDS], float speed);
 PL_API_END
 
 static inline bool pl_cb1_dynamic_expansion_mapping(enum pl_cb1_base_mode mode)

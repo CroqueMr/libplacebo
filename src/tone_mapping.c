@@ -682,6 +682,57 @@ float pl_cb1_update_scene_peak_with_speed(struct pl_cb1_scene_peak *state,
     return state->mapped_nits;
 }
 
+float pl_cb1_update_scene_stats(struct pl_cb1_scene_peak *state,
+    const uint32_t stats[PL_CB1_DYNAMIC_WORDS], float speed)
+{
+    uint64_t count = 0;
+    for (unsigned i = 1; i < PL_CB1_DYNAMIC_BINS; i++)
+        count += stats[i];
+    if (count < 32 || !stats[PL_CB1_DYNAMIC_MAX])
+        return state->mapped_nits;
+
+    unsigned middle = 1;
+    uint64_t seen = stats[middle];
+    while (seen < count / 2)
+        seen += stats[++middle];
+
+    const bool cut = !state->mapped_nits || fabsf(middle - state->middle_bin) >= 16;
+    const float peak = fminf(stats[PL_CB1_DYNAMIC_MAX] / 65536.0f, 10000.0f);
+    const uint64_t sum = ((uint64_t) stats[PL_CB1_DYNAMIC_CARRY] << 32) |
+                         stats[PL_CB1_DYNAMIC_SUM];
+    const float average = sum / (65535.0 * (count + stats[0]));
+    if (average > 1.0f)
+        return state->mapped_nits;
+    if (speed < 0.5f || speed > 2.0f || !isfinite(speed))
+        speed = 1.0f;
+
+    // Project the previous envelope onto the interval of the two latest
+    // maxima. One isolated high or missing sample cannot move the envelope.
+    float mapped = peak;
+    if (!cut) {
+        const float previous = exp2f((state->peak_bin - 80.5f) / 8.0f);
+        const float target = PL_CLAMP(state->mapped_nits, fminf(previous, peak),
+                                      fmaxf(previous, peak));
+        const float decay = target > state->mapped_nits ? 0.5f : 0.8f;
+        const float blend = 1.0f - powf(decay, speed);
+        mapped = state->mapped_nits;
+        if (fabsf(target - mapped) > mapped / 65535.0f)
+            mapped *= exp2f(blend * log2f(target / mapped));
+        if (fabsf(peak - mapped) <= peak / 65535.0f)
+            mapped = peak;
+    }
+    state->peak_bin = 80.5f + 8.0f * log2f(peak);
+    state->middle_bin = middle;
+    state->mapped_nits = mapped;
+    // Keep exposure independent of specular attack and release.
+    state->average_pq = cut ? average :
+        PL_MIX(state->average_pq, average, 1.0f - powf(0.8f, speed));
+    // Bound LUT churn to the precision of the measured PQ samples.
+    const float published = roundf(state->average_pq * 65535.0f) / 65535.0f;
+    state->average_nits = fminf(mapped, pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, published));
+    return mapped;
+}
+
 static float cb1_expansion_smoothstep(float low, float high, float value)
 {
     const float t = PL_CLAMP((value - low) / (high - low), 0.0f, 1.0f);
