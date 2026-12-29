@@ -468,6 +468,58 @@ static void pl_cb1_reference_clip_tests(pl_gpu gpu)
     pl_tex_destroy(gpu, &src);
 }
 
+static void pl_cb1_sdr_black_tests(pl_gpu gpu)
+{
+    const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+        PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+    if (!fmt)
+        return;
+
+    enum { W = 2 };
+    float pixels[W][W][4] = {0};
+    for (int y = 0; y < W; y++) {
+        for (int x = 0; x < W; x++) {
+            for (int c = 0; c < 3; c++)
+                pixels[y][x][c] = y < W / 2 ? 0 : 0.1f;
+            pixels[y][x][3] = 1;
+        }
+    }
+    pl_tex src = pl_tex_create(gpu, pl_tex_params(.w=W, .h=W, .format=fmt,
+        .sampleable=true, .initial_data=pixels));
+    pl_tex dst = pl_tex_create(gpu, pl_tex_params(.w=W, .h=W, .format=fmt,
+        .renderable=true, .host_readable=true));
+    pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
+    REQUIRE(src && dst && dp);
+    for (int bits = 8; bits <= 12; bits += 2) {
+        pl_shader sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_sample_nearest(sh, pl_sample_src(.tex=src)));
+        pl_shader_encode_color(sh, &(struct pl_color_repr) {
+            .sys = PL_COLOR_SYSTEM_RGB, .levels = PL_COLOR_LEVELS_LIMITED,
+            .bits = {.sample_depth=bits, .color_depth=bits},
+        });
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader=&sh, .target=dst)));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex=dst, .ptr=pixels)));
+        REQUIRE(pixels[0][0][0] * ((1 << bits) - 1) == (16 << (bits - 8)));
+    }
+    pl_shader_obj state = NULL;
+    pl_shader sh = pl_dispatch_begin(dp);
+    REQUIRE(pl_shader_sample_nearest(sh, pl_sample_src(.tex=src)));
+    pl_shader_color_map(sh, NULL, pl_color_space_hdr10, (struct pl_color_space) {
+        .primaries = PL_COLOR_PRIM_BT_709, .transfer = PL_COLOR_TRC_GAMMA24,
+        .hdr = {.min_luma=0.005f, .max_luma=100},
+    }, &state, false);
+    REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader=&sh, .target=dst)));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex=dst, .ptr=pixels)));
+    for (int c = 0; c < 3; c++) {
+        REQUIRE(pixels[0][0][c] == 0);
+        REQUIRE(pixels[W-1][0][c] > 0);
+    }
+    pl_shader_obj_destroy(&state);
+    pl_dispatch_destroy(&dp);
+    pl_tex_destroy(gpu, &dst);
+    pl_tex_destroy(gpu, &src);
+}
+
 static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
 {
     if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430) ||
@@ -3681,6 +3733,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_cb1_chroma_tests(gpu, true);
     pl_cb1_chroma_tests(gpu, false);
     pl_cb1_reference_clip_tests(gpu);
+    pl_cb1_sdr_black_tests(gpu);
     pl_cb1_dynamic_sampling_tests(gpu);
 #ifdef PL_HAVE_DOVI
     pl_dovi_tests(gpu);
