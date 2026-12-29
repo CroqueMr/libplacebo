@@ -3297,6 +3297,8 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
     const struct pl_cb1_compressor compressor = authored ? authored->compressor : (struct pl_cb1_compressor){0};
     const bool compression = compressor.ratio != 0;
     const struct pl_cb1_hdr_mapping hdr_mapping = authored ? authored->hdr_mapping : (struct pl_cb1_hdr_mapping){0};
+    const struct pl_cb1_adaptive_curve *adaptive =
+        hdr_mapping.mode == PL_CB1_BASE_DYNAMIC_ADAPTIVE_HDR ? authored->adaptive : NULL;
     const bool creative = pl_cb1_hdr_mapping_active(hdr_mapping);
     pl_buf dynamic_peak = authored ? authored->dynamic_peak : NULL;
     if (!pl_cb1_hdr_mapping_valid(hdr_mapping) || (creative &&
@@ -3951,8 +3953,6 @@ static void shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *
                 return;
             }
             bool valid = true;
-            const struct pl_cb1_adaptive_curve *adaptive =
-                hdr_mapping.mode == PL_CB1_BASE_DYNAMIC_ADAPTIVE_HDR ? authored->adaptive : NULL;
             struct tone_lut_params lut_params = {.adaptive=adaptive,.tone=tone,.exposure=dt_exposure,.valid=&valid,
                 .mapping=mapping,.mastering_peak=mastering_peak,.reference_white=reference_white,
                 .target_peak=requested_target,.compressor=compressor,.hdr_mapping=hdr_mapping,
