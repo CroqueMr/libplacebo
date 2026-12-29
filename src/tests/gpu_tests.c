@@ -520,6 +520,50 @@ static void pl_cb1_sdr_black_tests(pl_gpu gpu)
     pl_tex_destroy(gpu, &src);
 }
 
+static void pl_cb1_adaptive_upload_tests(pl_gpu gpu)
+{
+    const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+        PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+    if (!fmt)
+        return;
+
+    pl_tex target = pl_tex_create(gpu, pl_tex_params(.w=2, .h=2, .format=fmt,
+        .renderable=true, .host_readable=true));
+    pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
+    REQUIRE(target && dp);
+    pl_shader_obj state = NULL;
+    struct pl_color_map_args args = {
+        .src = pl_color_space_hdr10, .dst = pl_color_space_hdr10, .state = &state,
+    };
+    args.src.hdr.max_luma = 1000;
+    args.dst.hdr.max_luma = 2000;
+    struct pl_cb1_adaptive_curve transition = {0};
+    struct pl_cb1_luminance_curve curve = {
+        .hdr_mapping = {.mode=PL_CB1_BASE_DYNAMIC_ADAPTIVE_HDR, .target_peak=2000,
+            .dynamic={.strength=1, .fallback_peak=1000}},
+    };
+    float last = 0;
+    for (int i = 0; i < 4; i++) {
+        curve.hdr_mapping.source_peak = i ? 1000 : 0;
+        pl_cb1_adaptive_advance(&transition, curve.hdr_mapping, i == 3 ? 3 : i * .1);
+        curve.adaptive = transition.moving ? &transition : NULL;
+        pl_shader sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+            .body = "color = vec4(0.7, 0.7, 0.7, 1.0);",
+            .input = PL_SHADER_SIG_NONE, .output = PL_SHADER_SIG_COLOR,
+        }));
+        pl_shader_color_map_cb1_curve(sh, NULL, &args, &curve);
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader=&sh, .target=target)));
+        float pixels[2][2][4];
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex=target, .ptr=pixels)));
+        REQUIRE(pixels[0][0][0] > last);
+        last = pixels[0][0][0];
+    }
+    pl_shader_obj_destroy(&state);
+    pl_dispatch_destroy(&dp);
+    pl_tex_destroy(gpu, &target);
+}
+
 static void pl_cb1_dynamic_sampling_tests(pl_gpu gpu)
 {
     if (gpu->glsl.version < (gpu->glsl.gles ? 310 : 430) ||
@@ -3734,6 +3778,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_cb1_chroma_tests(gpu, false);
     pl_cb1_reference_clip_tests(gpu);
     pl_cb1_sdr_black_tests(gpu);
+    pl_cb1_adaptive_upload_tests(gpu);
     pl_cb1_dynamic_sampling_tests(gpu);
 #ifdef PL_HAVE_DOVI
     pl_dovi_tests(gpu);
