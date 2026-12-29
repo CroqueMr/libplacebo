@@ -854,8 +854,22 @@ bool pl_cb1_adaptive_advance(struct pl_cb1_adaptive_curve *c,
     if (!reset && !dt)
         return false;
     c->pts = pts;
-    if (!reset && !moving && c->peak == m.source_peak && c->average == m.dynamic.scene_average)
-        return false;
+    // A small correction can fit the rate budget in just one frame. Spread
+    // it over the observed sample interval (at most the three-frame cadence)
+    // so steady changes in the average do not become a staircase.
+    if (reset) {
+        c->held = c->remaining = 0;
+    } else if (c->peak != m.source_peak || c->average != m.dynamic.scene_average) {
+        c->remaining = c->held;
+        c->held = 0;
+    } else {
+        if (c->held < 2)
+            c->held++;
+        if (!moving)
+            return false;
+        if (c->remaining)
+            c->remaining--;
+    }
 
     c->target = m.target_peak;
     c->master = master;
@@ -872,9 +886,9 @@ bool pl_cb1_adaptive_advance(struct pl_cb1_adaptive_curve *c,
     // Legacy Adaptive limits the largest change of the whole expansion in
     // nits per second. One blend factor preserves order across the curve.
     const double budget = .5 * dt * fmax(fabs(c->target - master), .12 * (master - 10));
-    c->moving = !reset && change > budget;
+    c->moving = !reset && change > 0 && (c->remaining || change > budget);
     if (c->moving) {
-        const float alpha = budget / change;
+        const float alpha = fmin(1.0 / (1 + c->remaining), budget / change);
         for (int i = 0; i <= PL_CB1_ADAPTIVE_STEPS; i++)
             c->extra[i] += alpha * (desired[i] - c->extra[i]);
     } else {

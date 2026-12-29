@@ -179,6 +179,7 @@ struct pl_cb1_adaptive_curve {
     float target, master, peak, average;
     double pts;
     bool moving;
+    unsigned char held, remaining;
 };
 
 PL_API bool pl_cb1_adaptive_advance(struct pl_cb1_adaptive_curve *curve,
