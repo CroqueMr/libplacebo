@@ -3157,14 +3157,16 @@ void pl_shader_cb1_dynamic_cap(pl_shader sh, float nits)
 void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
     const struct pl_color_space *source, bool prelinearized, const float rect[4])
 {
-    if (!buffer || !sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
+    if (!buffer || buffer->params.size < PL_CB1_DYNAMIC_BINS * sizeof(uint32_t) ||
+        !sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         return;
     if (!prelinearized) {
         GLSL("{vec4 cb1_dynamic_signal=color;\n");
         pl_shader_linearize(sh, source);
     }
     struct pl_buffer_var bins = {.var = pl_var_uint("cb1_dynamic_histogram")};
-    bins.var.dim_a = PL_CB1_DYNAMIC_BINS;
+    const bool extended = buffer->params.size >= PL_CB1_DYNAMIC_WORDS * sizeof(uint32_t);
+    bins.var.dim_a = extended ? PL_CB1_DYNAMIC_WORDS : PL_CB1_DYNAMIC_BINS;
     bins.layout = pl_std430_layout(0, &bins.var);
     sh_desc(sh, (struct pl_shader_desc){
         .desc = {.name="CB1DynamicPeak", .type=PL_DESC_BUF_STORAGE,
@@ -3186,8 +3188,19 @@ void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
         GLSL(" && all(greaterThanEqual(pos,"$".xy)) && all(lessThan(pos,"$".zw))",area,area);
     }
     GLSL("){float v=dot(color.rgb,"$")*"$"; "
-         "if(!isinf(v)) atomicAdd("$"[v>0.001?%s:0u],1u);}}\n",
+         "if(!isinf(v) && !isnan(v)){v=clamp(v,0.0,10000.0);"
+         "atomicAdd("$"[v>0.001?%s:0u],1u);\n",
          weights, SH_FLOAT_DYN(PL_COLOR_SDR_WHITE), table, PL_CB1_DYNAMIC_BIN_GLSL);
+    if (extended) {
+        GLSL("float pq_y=pow(v/10000.0,%f);"
+             "uint q=uint(round(65535.0*pow((%f+%f*pq_y)/(1.0+%f*pq_y),%f)));"
+             "atomicMax("$"[%d],uint(round(v*65536.0)));"
+             "uint old=atomicAdd("$"[%d],q);"
+             "if(old+q<old) atomicAdd("$"[%d],1u);\n",
+             PQ_M1, PQ_C1, PQ_C2, PQ_C3, PQ_M2, table, PL_CB1_DYNAMIC_MAX,
+             table, PL_CB1_DYNAMIC_SUM, table, PL_CB1_DYNAMIC_CARRY);
+    }
+    GLSL("}}}\n");
     if (!prelinearized)
         GLSL("color=cb1_dynamic_signal;}\n");
 }

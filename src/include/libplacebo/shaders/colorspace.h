@@ -584,6 +584,8 @@ PL_API void pl_shader_cb1_sample_output_peak(pl_shader sh, pl_buf buffer,
 // Preserve channel ratios when a saturated highlight reaches the dynamic output cap.
 PL_API void pl_shader_cb1_dynamic_cap(pl_shader sh, float nits);
 // Shader must contain video RGB prior to authored tone mapping.
+// Zero PL_CB1_DYNAMIC_WORDS uints before each draw for pl_cb1_update_scene_stats.
+// A histogram-only buffer of PL_CB1_DYNAMIC_BINS words remains supported.
 PL_API void pl_shader_cb1_sample_dynamic_peak(pl_shader sh, pl_buf buffer,
     const struct pl_color_space *source, bool prelinearized, const float rect[4]);
 PL_API void pl_shader_cb1_sample_source_peak(pl_shader sh, pl_buf buffer,

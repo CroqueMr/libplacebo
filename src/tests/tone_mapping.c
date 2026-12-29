@@ -300,8 +300,88 @@ static void test_display_curve_near_black(void)
             PL_CB1_DISPLAY_LUT_NEUTRAL);
 }
 
+static void test_dynamic_fade(void)
+{
+    // Rising neutral field with 5% black and a fixed 0.5% specular patch.
+    for (int bits = 10; bits <= 12; bits += 2) {
+        const float scale = (1 << bits) - 1;
+        const int first = lroundf(pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 80) * scale);
+        const int last = lroundf(pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 120) * scale);
+        for (int target = 100; target <= 600; target += 500) {
+            struct pl_cb1_scene_peak scene = {0};
+            float prev = 0;
+            for (int code = first; code <= last; code++) {
+                const float y = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, code / scale);
+                uint32_t s[PL_CB1_DYNAMIC_WORDS] = {0};
+                s[0] = 500;
+                s[81 + (int) floorf(8 * log2f(y))] = 9450;
+                s[176] = 50;
+                s[PL_CB1_DYNAMIC_MAX] = 4000u << 16;
+                s[PL_CB1_DYNAMIC_SUM] = 9450 * lroundf(65535 * code / scale) +
+                    50 * lroundf(65535 * pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 4000));
+                pl_cb1_update_scene_stats(&scene, s, 1);
+                const struct pl_cb1_hdr_mapping curve = {
+                    .mode = PL_CB1_BASE_DYNAMIC_LIBPLACEBO,
+                    .source_peak = scene.mapped_nits, .target_peak = target,
+                    .dynamic = {.strength = 1, .fallback_peak = 4000,
+                                .scene_average = scene.average_nits},
+                };
+                const float value = pl_cb1_dynamic_compression_sample(curve, y);
+                REQUIRE(value >= prev);
+                prev = value;
+            }
+        }
+    }
+}
+
+static void test_dynamic_scene_stats(void)
+{
+    struct pl_cb1_scene_peak scene = {0};
+    uint32_t s[PL_CB1_DYNAMIC_WORDS] = {0};
+    s[0] = 500;
+    s[110] = 9000;
+    s[150] = 481;
+    s[160] = 19;
+    s[PL_CB1_DYNAMIC_MAX] = 1000u << 16;
+    s[PL_CB1_DYNAMIC_SUM] = 20000u * 10000;
+    REQUIRE(pl_cb1_update_scene_stats(&scene, s, 1) == 1000);
+    s[150]--;
+    s[160]++;
+    REQUIRE(pl_cb1_update_scene_stats(&scene, s, 1) == 1000);
+    REQUIRE_FEQ(scene.average_pq, 20000.0f / 65535, 0.000001f);
+
+    // One missed observation or isolated glint must not move the next frame.
+    for (int i = 0; i < 2; i++) {
+        s[PL_CB1_DYNAMIC_MAX] = (i ? 4000u : 400u) << 16;
+        REQUIRE(pl_cb1_update_scene_stats(&scene, s, 1) == 1000);
+        s[PL_CB1_DYNAMIC_MAX] = 1000u << 16;
+        REQUIRE(pl_cb1_update_scene_stats(&scene, s, 1) == 1000);
+    }
+    s[PL_CB1_DYNAMIC_MAX] = 4000u << 16;
+    pl_cb1_update_scene_stats(&scene, s, 1);
+    struct pl_cb1_scene_peak slow = scene, fast = scene;
+    pl_cb1_update_scene_stats(&slow, s, 0.5f);
+    pl_cb1_update_scene_stats(&fast, s, 2.0f);
+    REQUIRE(slow.mapped_nits > 1000 && fast.mapped_nits > slow.mapped_nits);
+    REQUIRE(fast.mapped_nits < 4000);
+
+    // Cut to full white, including a PQ sum larger than a 32-bit counter.
+    memset(s, 0, sizeof(s));
+    s[134] = 129600;
+    s[PL_CB1_DYNAMIC_MAX] = 100u << 16;
+    const uint64_t sum = UINT64_C(129600) * 33297;
+    s[PL_CB1_DYNAMIC_SUM] = (uint32_t) sum;
+    s[PL_CB1_DYNAMIC_CARRY] = sum >> 32;
+    REQUIRE(pl_cb1_update_scene_stats(&scene, s, 1) == 100);
+    REQUIRE_FEQ(scene.average_pq, 33297.0f / 65535, 0.000001f);
+    memset(s, 0, sizeof(s));
+    REQUIRE(pl_cb1_update_scene_stats(&scene, s, 1) == 100);
+}
+
 int main()
 {
+    test_dynamic_scene_stats();
+    test_dynamic_fade();
     test_display_curve_near_black();
     test_cm4_sample();
     test_cm4_source_peaks();
